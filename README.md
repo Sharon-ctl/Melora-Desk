@@ -1,47 +1,27 @@
 # Melora
 
-Melora is a small native Windows music player that places a compact playback bar over the taskbar. It searches and streams tracks through YouTube Music without requiring a Google account. Playback is standalone; Melora does not inspect or control audio from other apps.
+Melora is a lightweight Windows music player that lives on the taskbar. It searches and streams music through YouTube Music without requiring an account. It plays its own audio and does not capture audio from other apps.
 
 ## Features
 
-- Compact artwork and previous, play/pause, and next controls on the taskbar.
-- A flyout with larger artwork, track progress and seeking, transport controls, and song search.
-- Debounced live search results with artwork, a compact volume slider with a live speaker/mute icon, and polished shuffle and repeat controls.
-- Artwork-derived accent colors, subtle player/search animations, and a Melora logo placeholder when idle.
-- A lightweight settings dashboard with a GitHub release update check.
-- AAC audio decoding and Windows shared-mode audio output.
-- WinHTTP networking, Windows taskbar geometry, DPI-aware placement, and light/dark system colors.
-- A rounded settings dashboard for startup behavior, media keys, and progress updates.
-- Smooth progress refreshes, rounded transport buttons, and hover/pressed feedback.
+- Compact taskbar player with artwork, previous, play/pause, and next controls.
+- Expandable player with full song search, artwork, progress and seeking.
+- Shuffle, repeat, and volume controls.
+- Artwork-based accent colors, smooth transitions, and a Melora logo when no song is playing.
+- Settings dashboard for launch at sign-in, media keys, smooth progress, and update checks.
+- Adapts to the primary taskbar's edge and size, including left, right, top, and bottom placement.
 
-Melora currently targets the primary Windows taskbar. It detects its edge and dimensions and supports left, right, top, and bottom placement. Windows taskbar internals and third-party replacements are not a stable public API, so compatibility with modified taskbars can vary.
+## Install and use
 
-## Download
+Download [Melora Setup](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.0/Melora-Setup-v0.5.0.exe) or the [portable app](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.0/Melora.exe). Setup requires administrator approval and includes the Microsoft Visual C++ runtimes for both x86 and x64. Launch at sign-in is selected by default and can be changed in the settings dashboard.
 
-Install Melora with the latest [Melora Setup release](https://github.com/Sharon-ctl/Melora-Desk/releases/latest). The per-machine installer adds a Start menu shortcut, offers a desktop shortcut, and enables launch at sign-in by default. It bundles the Microsoft Visual C++ x86 and x64 redistributables so a separate runtime download is not needed. Setup requests administrator access to install those shared runtimes.
+Click the taskbar player to open the full player. Type a song or artist to search; matching tracks and artwork appear as you type. Select a result to start playback. Right-click the taskbar player and choose **Settings** to manage preferences, or use **Quit Melora** to exit.
 
-The release also includes a portable `Melora.exe`. Every push to `main` and every pull request runs the **Build Melora** workflow; its `Melora-Windows-x64` artifact includes both the installer and portable executable. Pushing a version tag such as `v0.2.0` creates a versioned GitHub Release.
+## How it works
 
-## Run
+Melora is written in Rust and uses native Windows APIs for its interface, networking, and shared-mode audio output. It requests AAC audio streams, decodes them locally, and plays them through Windows. Search is debounced and runs separately from playback; result artwork loads in the background.
 
-After setup, Melora starts with Windows by default. Click the taskbar bar or artwork to open the player. Enter a song or artist in **Search songs**, press Enter, then choose a result. Right-click the bar and choose **Settings** to change startup, media-key, and smooth-progress behavior. The same menu includes **Start with Windows** and **Quit Melora**.
-
-Melora uses YouTube Music's unauthenticated web interface. YouTube can change that interface or restrict requests, so search or playback may stop working until Melora is updated. Availability also depends on the track and region.
-
-## Build from source
-
-Requirements:
-
-- Rust stable (the project MSRV is 1.80).
-- Windows 10 or 11 with the Windows SDK and MSVC build tools for a local Windows build.
-
-Build on Windows:
-
-```powershell
-cargo build --release --locked
-```
-
-The executable is written to `target\release\Melora.exe`. The installer is built by GitHub Actions with Inno Setup. The `cargo test --release --lib --tests --locked` command runs the portable unit and mock-transport tests. The live YouTube Music canary is intentionally separate and is run by `.github/workflows/canary.yml`.
+YouTube Music's unauthenticated interface can change or restrict requests. Some tracks, regions, or networks may not be available for anonymous playback. Compatibility with third-party taskbar modifications can vary because Windows does not provide a stable public interface for embedding apps in modified taskbars.
 
 ## License
 

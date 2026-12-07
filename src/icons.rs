@@ -60,7 +60,7 @@ pub fn shuffle(c: &mut Canvas, r: Rect, col: Color) {
     let (w, h) = (r.w as f32, r.h as f32);
     let (x, y) = (r.x as f32, r.y as f32);
     let t = (w.min(h) * 0.09).max(1.2);
-    let line = |c: &mut Canvas, x0, y0, x1, y1| {
+    let line = |c: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32| {
         let len = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt().max(0.01);
         let (nx, ny) = (-(y1 - y0) / len * t / 2.0, (x1 - x0) / len * t / 2.0);
         c.fill_polygon(

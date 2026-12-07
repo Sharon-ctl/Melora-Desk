@@ -1,8 +1,15 @@
+//! Windows-only shell: taskbar placement, windows, audio device, network.
+
+mod app;
+mod bar;
+mod flyout;
 mod http;
+mod surface;
+mod taskbar;
+mod theme;
 mod util;
 mod wasapi;
 
 pub fn run() {
-    let _ = http::WinHttp::new();
-    let _ = wasapi::spawn;
+    app::run();
 }

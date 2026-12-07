@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::app::{self, App};
@@ -29,7 +30,7 @@ struct Layout {
     h: i32,
     header: Rect,
     close: Rect,
-    cards: [Rect; 3],
+    cards: [Rect; 4],
     footer: Rect,
 }
 
@@ -37,19 +38,20 @@ impl Layout {
     fn new(dpi: u32) -> Self {
         let s = |v| scale(v, dpi);
         let w = s(456);
-        let h = s(438);
+        let h = s(476);
         let card_x = s(22);
         let card_w = w - 2 * card_x;
-        let card_h = s(76);
+        let card_h = s(68);
         Self {
             w,
             h,
             header: Rect::new(card_x, s(24), card_w, s(56)),
             close: Rect::new(w - s(48), s(16), s(32), s(32)),
             cards: [
-                Rect::new(card_x, s(100), card_w, card_h),
-                Rect::new(card_x, s(190), card_w, card_h),
-                Rect::new(card_x, s(280), card_w, card_h),
+                Rect::new(card_x, s(98), card_w, card_h),
+                Rect::new(card_x, s(174), card_w, card_h),
+                Rect::new(card_x, s(250), card_w, card_h),
+                Rect::new(card_x, s(326), card_w, card_h),
             ],
             footer: Rect::new(card_x, h - s(48), card_w, s(24)),
         }
@@ -81,6 +83,7 @@ struct State {
     hover: Option<u8>,
     tracking: bool,
     notice: Option<String>,
+    update_available: bool,
 }
 
 pub struct Dashboard {
@@ -131,6 +134,7 @@ impl Dashboard {
                 hover: None,
                 tracking: false,
                 notice: None,
+                update_available: false,
             }),
         }
     }
@@ -210,6 +214,16 @@ impl Dashboard {
         }
     }
 
+    pub fn set_update_state(&self, available: Option<bool>, notice: String) {
+        let mut state = self.state.borrow_mut();
+        if let Some(value) = available {
+            state.update_available = value;
+        }
+        state.notice = Some(notice);
+        drop(state);
+        self.invalidate();
+    }
+
     fn hide(&self, app: &App) {
         let _ = unsafe { ShowWindow(self.hwnd.get(), SW_HIDE) };
         {
@@ -249,6 +263,7 @@ impl Dashboard {
         let startup = app.startup_enabled();
         let view = app.player.snapshot();
         let mut state = self.state.borrow_mut();
+        let update_available = state.update_available;
         let layout = state.layout;
         if state
             .surf
@@ -262,7 +277,7 @@ impl Dashboard {
             None => return,
         };
         let hover = state.hover;
-        let notice = state.notice.take();
+        let notice = state.notice.clone();
         let has_notice = notice.is_some();
         let Some(surface) = state.surf.as_mut() else {
             return;
@@ -334,6 +349,12 @@ impl Dashboard {
                     settings.smooth_progress,
                     3u8,
                 ),
+                (
+                    "Check for updates",
+                    "Look for the latest Melora release",
+                    false,
+                    4u8,
+                ),
             ];
             for (i, (title, detail, enabled, hit)) in rows.into_iter().enumerate() {
                 let r = layout.cards[i];
@@ -402,18 +423,29 @@ impl Dashboard {
                 } else {
                     theme.track()
                 };
-                c.fill_round_rect(sw, s(13) as f32, switch);
-                let knob_x = if enabled {
-                    sw.right() - s(13)
+                if hit == 4 {
+                    c.fill_round_rect(sw, s(13) as f32, theme.accent_ui());
+                    labels.push(Text {
+                        value: if update_available { "Open" } else { "Check" }.into(),
+                        rect: sw,
+                        font: 2,
+                        color: Color::rgb(255, 255, 255),
+                        align: DT_CENTER | DT_VCENTER,
+                    });
                 } else {
-                    sw.x + s(13)
-                };
-                c.fill_circle(
-                    knob_x as f32,
-                    (sw.y + sw.h / 2) as f32,
-                    s(9) as f32,
-                    Color::rgb(255, 255, 255),
-                );
+                    c.fill_round_rect(sw, s(13) as f32, switch);
+                    let knob_x = if enabled {
+                        sw.right() - s(13)
+                    } else {
+                        sw.x + s(13)
+                    };
+                    c.fill_circle(
+                        knob_x as f32,
+                        (sw.y + sw.h / 2) as f32,
+                        s(9) as f32,
+                        Color::rgb(255, 255, 255),
+                    );
+                }
             }
 
             c.fill_rect(
@@ -562,6 +594,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     }
                 }
                 Some(3) => app.set_smooth_progress(!app.settings.get().smooth_progress),
+                Some(4) => {
+                    if dashboard.state.borrow().update_available {
+                        let url = wide("https://github.com/Sharon-ctl/Melora-Desk/releases/latest");
+                        let _ = ShellExecuteW(
+                            Some(hwnd),
+                            w!("open"),
+                            PCWSTR(url.as_ptr()),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            SW_SHOWNORMAL,
+                        );
+                    } else {
+                        app.check_for_updates();
+                    }
+                }
                 _ => {}
             }
             dashboard.invalidate();
@@ -569,6 +616,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_CLOSE => {
             dashboard.hide(&app);
+            LRESULT(0)
+        }
+        super::app::WM_APP_UPDATE_CHECKED => {
+            let notice = Box::from_raw(lparam.0 as *mut String);
+            dashboard.set_update_state(Some(wparam.0 == 2), *notice);
             LRESULT(0)
         }
         WM_DPICHANGED => {

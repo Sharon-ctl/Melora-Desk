@@ -11,7 +11,9 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
+};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -20,21 +22,31 @@ use super::bar::Bar;
 use super::dashboard::Dashboard;
 use super::flyout::Flyout;
 use super::http::WinHttp;
+use super::settings::Settings;
 use super::taskbar::{self, TaskbarInfo};
 use super::theme::Theme;
 use super::util::{pcwstr, wide};
 use super::wasapi;
-use super::settings::Settings;
 use crate::layout::{Edge, Hit};
 use crate::player::{Cmd, Player, Status};
 
 const WM_APP_STATE: u32 = WM_APP + 1;
 const WM_APP_RELAYOUT: u32 = WM_APP + 2;
 const WM_APP_RAISE: u32 = WM_APP + 3;
+pub(super) const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 10;
 
 const TIMER_RELAYOUT: usize = 1;
 const TIMER_TRIM: usize = 2;
 const TIMER_SAFETY: usize = 3;
+
+fn version_tuple(version: &str) -> Vec<u64> {
+    version
+        .trim_start_matches('v')
+        .split('.')
+        .map(|part| part.split_once('-').map_or(part, |(number, _)| number))
+        .map(|part| part.parse().unwrap_or(0))
+        .collect()
+}
 
 const HK_PLAY: i32 = 1;
 const HK_NEXT: i32 = 2;
@@ -83,6 +95,59 @@ fn post(msg: u32) {
 }
 
 impl App {
+    pub fn check_for_updates(&self) {
+        self.dashboard
+            .set_update_state(None, "Checking for updates…".into());
+        let hwnd = self.dashboard.hwnd.get().0 as isize;
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                use crate::ytm::Transport;
+                let net = WinHttp::new()?;
+                let response = net
+                    .get(
+                        "https://api.github.com/repos/Sharon-ctl/Melora-Desk/releases/latest",
+                        &[
+                            ("User-Agent", "Melora".into()),
+                            ("Accept", "application/vnd.github+json".into()),
+                        ],
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if !(200..300).contains(&response.status) {
+                    return Err(format!("Update check returned HTTP {}", response.status));
+                }
+                let json: serde_json::Value =
+                    serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+                json.get("tag_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .ok_or_else(|| "No release version found".into())
+            })();
+            let (code, text) = match result {
+                Ok(tag) if version_tuple(&tag) > version_tuple(env!("CARGO_PKG_VERSION")) => {
+                    (2usize, format!("Update available: {tag}"))
+                }
+                Ok(_) => (
+                    1usize,
+                    format!("Melora is up to date (v{})", env!("CARGO_PKG_VERSION")),
+                ),
+                Err(_) => (3usize, "Couldn't check for updates".into()),
+            };
+            let boxed = Box::into_raw(Box::new(text));
+            unsafe {
+                if PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    WM_APP_UPDATE_CHECKED,
+                    WPARAM(code),
+                    LPARAM(boxed as isize),
+                )
+                .is_err()
+                {
+                    drop(Box::from_raw(boxed));
+                }
+            }
+        });
+    }
     pub fn act(&self, hit: Hit) {
         match hit {
             Hit::Prev => self.player.send(Cmd::Prev),
@@ -228,7 +293,15 @@ impl App {
     }
 }
 
-unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, _c: i32, _t: u32, _time: u32) {
+unsafe extern "system" fn win_event(
+    _h: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _c: i32,
+    _t: u32,
+    _time: u32,
+) {
     match event {
         0x800B => {
             if id_object != 0 {
@@ -248,7 +321,15 @@ fn autostart_enabled() -> bool {
     unsafe {
         let sub = wide(RUN_KEY);
         let name = wide("Melora");
-        RegGetValueW(HKEY_CURRENT_USER, pcwstr(&sub), pcwstr(&name), RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            pcwstr(&sub),
+            pcwstr(&name),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            None,
+        ) == ERROR_SUCCESS
     }
 }
 
@@ -267,7 +348,14 @@ fn set_autostart(on: bool) -> bool {
             path.push(b'"' as u16);
             path.push(0);
             let mut key = HKEY::default();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, pcwstr(&sub), None, KEY_SET_VALUE, &mut key) == ERROR_SUCCESS {
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                pcwstr(&sub),
+                None,
+                KEY_SET_VALUE,
+                &mut key,
+            ) == ERROR_SUCCESS
+            {
                 let bytes = std::slice::from_raw_parts(path.as_ptr() as *const u8, path.len() * 2);
                 let result = RegSetValueExW(key, pcwstr(&name), None, REG_SZ, Some(bytes));
                 let _ = RegCloseKey(key);
@@ -287,7 +375,11 @@ pub fn context_menu(app: &App, owner: HWND, edge: Edge) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open player"));
         let _ = AppendMenuW(menu, MF_STRING, 2, w!("Settings..."));
-        let flags = if autostart_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let flags = if autostart_enabled() {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
         let _ = AppendMenuW(menu, flags, 3, w!("Start with Windows"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 4, w!("Quit Melora"));
@@ -299,7 +391,15 @@ pub fn context_menu(app: &App, owner: HWND, edge: Edge) {
             Edge::Right => TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
             _ => TPM_TOPALIGN,
         };
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, pt.x, pt.y, Some(0), owner, None);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | align,
+            pt.x,
+            pt.y,
+            Some(0),
+            owner,
+            None,
+        );
         let _ = DestroyMenu(menu);
         match cmd.0 {
             1 => app.flyout.show(app),
@@ -313,7 +413,12 @@ pub fn context_menu(app: &App, owner: HWND, edge: Edge) {
     }
 }
 
-unsafe extern "system" fn ctrl_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn ctrl_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let Some(app) = get() else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
@@ -407,7 +512,10 @@ pub fn run() {
         let hinst: HINSTANCE = GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
 
         let Ok(net) = WinHttp::new() else { return };
-        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Relaxed,
+        );
 
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
             // Coalesce bursts into one UI message.
@@ -445,7 +553,20 @@ pub fn run() {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let Ok(ctrl) = CreateWindowExW(WS_EX_TOOLWINDOW, class, w!("Melora"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst), None) else {
+        let Ok(ctrl) = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class,
+            w!("Melora"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst),
+            None,
+        ) else {
             return;
         };
         app.ctrl.set(ctrl);

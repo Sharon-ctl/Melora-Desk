@@ -147,7 +147,13 @@ pub fn bar_layout(edge: Edge, thickness: i32) -> BarLayout {
 /// Where the bar goes, in the same coordinate space as `taskbar`/`tray`.
 /// It sits flush against the notification area (or the taskbar's far end if
 /// there is none).
-pub fn place_bar(edge: Edge, taskbar: Rect, tray: Option<Rect>, l: &BarLayout, margin: i32) -> Rect {
+pub fn place_bar(
+    edge: Edge,
+    taskbar: Rect,
+    tray: Option<Rect>,
+    l: &BarLayout,
+    margin: i32,
+) -> Rect {
     if !edge.vertical() {
         let right = tray.map_or(taskbar.right(), |t| t.x) - margin;
         let x = (right - l.w).max(taskbar.x);
@@ -161,7 +167,14 @@ pub fn place_bar(edge: Edge, taskbar: Rect, tray: Option<Rect>, l: &BarLayout, m
 
 /// Where the flyout opens: on the screen side of the taskbar, centred on the
 /// bar, clamped into the monitor's work area.
-pub fn place_flyout(edge: Edge, taskbar: Rect, bar: Rect, work: Rect, size: (i32, i32), gap: i32) -> (i32, i32) {
+pub fn place_flyout(
+    edge: Edge,
+    taskbar: Rect,
+    bar: Rect,
+    work: Rect,
+    size: (i32, i32),
+    gap: i32,
+) -> (i32, i32) {
     let (w, h) = size;
     let (cx, cy) = bar.center();
     let (x, y) = match edge {
@@ -178,7 +191,7 @@ pub fn place_flyout(edge: Edge, taskbar: Rect, bar: Rect, work: Rect, size: (i32
 // ---------------------------------------------------------------- flyout
 
 pub const FLYOUT_W: i32 = 300;
-pub const FLYOUT_H: i32 = 484;
+pub const FLYOUT_H: i32 = 514;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlyoutLayout {
@@ -194,6 +207,8 @@ pub struct FlyoutLayout {
     pub play: Rect,
     pub next: Rect,
     pub search: Rect,
+    pub volume: Rect,
+    pub repeat: Rect,
     pub row_h: i32,
 }
 
@@ -215,7 +230,10 @@ pub fn flyout_layout(dpi: u32) -> FlyoutLayout {
     let play = Rect::new(cx - btn / 2, by, btn, btn);
     let prev = Rect::new(play.x - btn - s(14), by, btn, btn);
     let next = Rect::new(play.right() + s(14), by, btn, btn);
-    let search = Rect::new(pad, play.bottom() + s(12), art_sz, s(32));
+    let controls_y = play.bottom() + s(8);
+    let repeat = Rect::new(w - pad - s(52), controls_y, s(52), s(28));
+    let volume = Rect::new(pad, controls_y + s(4), w - 2 * pad - s(64), s(20));
+    let search = Rect::new(pad, controls_y + s(38), art_sz, s(32));
     let h = search.bottom() + s(14);
     FlyoutLayout {
         w,
@@ -230,6 +248,8 @@ pub fn flyout_layout(dpi: u32) -> FlyoutLayout {
         play,
         next,
         search,
+        volume,
+        repeat,
         row_h: s(48),
     }
 }
@@ -237,7 +257,12 @@ pub fn flyout_layout(dpi: u32) -> FlyoutLayout {
 impl FlyoutLayout {
     /// Search-result row `i` (they replace the artwork while visible).
     pub fn result_row(&self, i: usize) -> Rect {
-        Rect::new(self.art.x, self.art.y + self.row_h * i as i32, self.art.w, self.row_h)
+        Rect::new(
+            self.art.x,
+            self.art.y + self.row_h * i as i32,
+            self.art.w,
+            self.row_h,
+        )
     }
 
     pub fn max_rows(&self) -> usize {
@@ -267,7 +292,10 @@ mod tests {
             let l = bar_layout(Edge::Bottom, t);
             assert_eq!(l.h, t);
             for r in [l.art, l.prev, l.play, l.next] {
-                assert!(r.x >= 0 && r.y >= 0 && r.right() <= l.w && r.bottom() <= l.h, "t={t} {r:?}");
+                assert!(
+                    r.x >= 0 && r.y >= 0 && r.right() <= l.w && r.bottom() <= l.h,
+                    "t={t} {r:?}"
+                );
             }
             // Buttons never overlap.
             assert!(l.prev.right() <= l.play.x && l.play.right() <= l.next.x);
@@ -281,9 +309,16 @@ mod tests {
             let l = bar_layout(Edge::Left, t);
             assert_eq!(l.w, t);
             for r in [l.art, l.prev, l.play, l.next] {
-                assert!(r.x >= 0 && r.y >= 0 && r.right() <= l.w && r.bottom() <= l.h, "t={t} {r:?}");
+                assert!(
+                    r.x >= 0 && r.y >= 0 && r.right() <= l.w && r.bottom() <= l.h,
+                    "t={t} {r:?}"
+                );
             }
-            assert!(l.art.bottom() <= l.prev.y && l.prev.bottom() <= l.play.y && l.play.bottom() <= l.next.y);
+            assert!(
+                l.art.bottom() <= l.prev.y
+                    && l.prev.bottom() <= l.play.y
+                    && l.play.bottom() <= l.next.y
+            );
         }
     }
 
@@ -351,15 +386,36 @@ mod tests {
         assert_eq!(x, 1920 - 300 - 8);
         // Top: below the taskbar.
         let tb = Rect::new(0, 0, 1920, 40);
-        let (_, y) = place_flyout(Edge::Top, tb, Rect::new(1500, 0, 150, 40), Rect::new(0, 40, 1920, 1040), size, 8);
+        let (_, y) = place_flyout(
+            Edge::Top,
+            tb,
+            Rect::new(1500, 0, 150, 40),
+            Rect::new(0, 40, 1920, 1040),
+            size,
+            8,
+        );
         assert_eq!(y, 48);
         // Left: right of the taskbar; Right: left of it.
         let tb = Rect::new(0, 0, 62, 1080);
-        let (x, y) = place_flyout(Edge::Left, tb, Rect::new(0, 800, 62, 160), Rect::new(62, 0, 1858, 1080), size, 8);
+        let (x, y) = place_flyout(
+            Edge::Left,
+            tb,
+            Rect::new(0, 800, 62, 160),
+            Rect::new(62, 0, 1858, 1080),
+            size,
+            8,
+        );
         assert_eq!(x, 70);
         assert!(y + 484 <= 1080);
         let tb = Rect::new(1858, 0, 62, 1080);
-        let (x, _) = place_flyout(Edge::Right, tb, Rect::new(1858, 800, 62, 160), Rect::new(0, 0, 1858, 1080), size, 8);
+        let (x, _) = place_flyout(
+            Edge::Right,
+            tb,
+            Rect::new(1858, 800, 62, 160),
+            Rect::new(0, 0, 1858, 1080),
+            size,
+            8,
+        );
         assert_eq!(x, 1858 - 300 - 8);
     }
 
@@ -377,6 +433,10 @@ mod tests {
             assert_eq!(l.progress_fraction(l.progress.right() + 10), 1.0);
         }
         let l = flyout_layout(96);
-        assert!((l.h - FLYOUT_H).abs() <= 4, "design height drifted: {}", l.h);
+        assert!(
+            (l.h - FLYOUT_H).abs() <= 4,
+            "design height drifted: {}",
+            l.h
+        );
     }
 }

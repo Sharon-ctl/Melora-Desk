@@ -36,6 +36,9 @@ pub struct View {
     /// Seconds; 0 when unknown.
     pub duration: f64,
     pub results: Vec<Track>,
+    pub result_art: Vec<Option<Arc<Image>>>,
+    pub suggestions: Vec<String>,
+    pub repeat: bool,
     pub searching: bool,
     pub search_error: Option<String>,
     pub art: Option<Arc<Image>>,
@@ -49,6 +52,7 @@ impl View {
 
 pub enum Cmd {
     Search(String),
+    Suggest(String),
     PlayTrack(Track),
     PlayResult(usize),
     ClearResults,
@@ -56,6 +60,7 @@ pub enum Cmd {
     Next,
     Prev,
     Seek(f64),
+    SetRepeat(bool),
     Ended,
     Failed(String),
     Quit,
@@ -92,6 +97,8 @@ impl Player {
             idx: 0,
             retried: false,
             art_gen: Arc::new(Mutex::new(0)),
+            result_gen: Arc::new(Mutex::new(0)),
+            repeat: false,
         };
         let handle = thread::Builder::new()
             .name("melora-player".into())
@@ -137,6 +144,8 @@ struct Worker {
     /// Whether the current track already got its one mid-stream retry.
     retried: bool,
     art_gen: Arc<Mutex<u64>>,
+    result_gen: Arc<Mutex<u64>>,
+    repeat: bool,
 }
 
 impl Worker {
@@ -154,8 +163,11 @@ impl Worker {
             match cmd {
                 Cmd::Quit => break,
                 Cmd::Search(q) => self.search(&q),
+                Cmd::Suggest(q) => self.suggest(&q),
                 Cmd::ClearResults => self.update(|v| {
                     v.results.clear();
+                    v.result_art.clear();
+                    v.suggestions.clear();
                     v.search_error = None;
                 }),
                 Cmd::PlayTrack(t) => self.start_queue(t),
@@ -175,9 +187,17 @@ impl Worker {
                         (self.notify)();
                     }
                 }
+                Cmd::SetRepeat(value) => {
+                    self.repeat = value;
+                    self.update(|v| v.repeat = value);
+                }
                 Cmd::Ended => {
                     if self.status() == Status::Playing {
-                        self.next();
+                        if self.repeat {
+                            self.engine.seek(0.0);
+                        } else {
+                            self.next();
+                        }
                     }
                 }
                 Cmd::Failed(e) => self.stream_failed(e),
@@ -190,6 +210,7 @@ impl Worker {
         self.update(|v| {
             v.searching = true;
             v.search_error = None;
+            v.suggestions.clear();
         });
         let r = self.client.search(q);
         self.update(|v| {
@@ -197,6 +218,8 @@ impl Worker {
             match r {
                 Ok(mut t) => {
                     t.truncate(MAX_RESULTS);
+                    v.suggestions.clear();
+                    v.result_art = vec![None; t.len()];
                     if t.is_empty() {
                         v.search_error = Some("No results".into());
                     }
@@ -204,9 +227,36 @@ impl Worker {
                 }
                 Err(e) => {
                     v.results.clear();
+                    v.result_art.clear();
                     v.search_error = Some(e.to_string());
                 }
             }
+        });
+        let tracks = self.view.lock().unwrap().results.clone();
+        if !tracks.is_empty() {
+            self.fetch_result_art(tracks);
+        }
+    }
+
+    fn suggest(&mut self, q: &str) {
+        if q.trim().is_empty() {
+            self.update(|v| {
+                v.suggestions.clear();
+                v.results.clear();
+                v.result_art.clear();
+                v.search_error = None;
+            });
+            return;
+        }
+        self.update(|v| {
+            v.results.clear();
+            v.result_art.clear();
+            v.suggestions.clear();
+            v.search_error = None;
+        });
+        let response = self.client.suggestions(q).unwrap_or_default();
+        self.update(|v| {
+            v.suggestions = response;
         });
     }
 
@@ -269,7 +319,9 @@ impl Worker {
 
     /// Append YouTube Music's "up next" radio after the current track.
     fn extend_queue(&mut self) {
-        let Some(cur) = self.queue.get(self.idx).cloned() else { return };
+        let Some(cur) = self.queue.get(self.idx).cloned() else {
+            return;
+        };
         if let Ok(more) = self.client.up_next(&cur.id) {
             for t in more {
                 if !self.queue.iter().any(|q| q.id == t.id) {
@@ -295,7 +347,9 @@ impl Worker {
     }
 
     fn play_current(&mut self, resume_at: Option<f64>) {
-        let Some(track) = self.queue.get(self.idx).cloned() else { return };
+        let Some(track) = self.queue.get(self.idx).cloned() else {
+            return;
+        };
         if resume_at.is_none() {
             self.retried = false;
         }
@@ -352,10 +406,7 @@ impl Worker {
             fetch.probe_len()?
         };
         let src = RangedSource::new(fetch, len);
-        let info = self
-            .engine
-            .load(Box::new(src))
-            .map_err(YtmError::Network)?;
+        let info = self.engine.load(Box::new(src)).map_err(YtmError::Network)?;
         Ok(info.duration.or(s.duration))
     }
 
@@ -383,14 +434,63 @@ impl Worker {
                     if *gen_cell.lock().unwrap() != gen {
                         return; // a newer track took over
                     }
-                    let Ok(bytes) = client.fetch_bytes(&url) else { continue };
-                    let Ok(img) = art::decode_square(&bytes, ART_PX, crop) else { continue };
+                    let Ok(bytes) = client.fetch_bytes(&url) else {
+                        continue;
+                    };
+                    let Ok(img) = art::decode_square(&bytes, ART_PX, crop) else {
+                        continue;
+                    };
                     if *gen_cell.lock().unwrap() != gen {
                         return;
                     }
                     view.lock().unwrap().art = Some(Arc::new(img));
                     notify();
                     return;
+                }
+            });
+    }
+
+    fn fetch_result_art(&self, tracks: Vec<Track>) {
+        let generation = {
+            let mut g = self.result_gen.lock().unwrap();
+            *g += 1;
+            *g
+        };
+        let client = self.client.clone();
+        let view = self.view.clone();
+        let notify = self.notify.clone();
+        let gen_cell = self.result_gen.clone();
+        let _ = thread::Builder::new()
+            .name("melora-search-art".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                for (i, track) in tracks.iter().enumerate() {
+                    if *gen_cell.lock().unwrap() != generation {
+                        return;
+                    }
+                    let mut urls = Vec::new();
+                    if let Some(url) = &track.art_url {
+                        urls.push(art_url_sized(url, 96));
+                    }
+                    urls.push(video_thumb_url(&track.id));
+                    for url in urls {
+                        let Ok(bytes) = client.fetch_bytes(&url) else {
+                            continue;
+                        };
+                        let Ok(img) = art::decode_square(&bytes, 72, 1.0) else {
+                            continue;
+                        };
+                        if *gen_cell.lock().unwrap() != generation {
+                            return;
+                        }
+                        if let Ok(mut v) = view.lock() {
+                            if let Some(slot) = v.result_art.get_mut(i) {
+                                *slot = Some(Arc::new(img));
+                            }
+                        }
+                        notify();
+                        break;
+                    }
                 }
             });
     }
@@ -414,7 +514,8 @@ impl StreamFetch {
         if !(200..300).contains(&r.status) {
             return Err(YtmError::Http(r.status));
         }
-        r.total_len.ok_or_else(|| YtmError::Parse("no stream length".into()))
+        r.total_len
+            .ok_or_else(|| YtmError::Parse("no stream length".into()))
     }
 }
 
@@ -461,7 +562,11 @@ mod tests {
     }
 
     fn ok(body: Vec<u8>) -> Result<Response, YtmError> {
-        Ok(Response { status: 200, body, total_len: None })
+        Ok(Response {
+            status: 200,
+            body,
+            total_len: None,
+        })
     }
 
     fn track_json(id: &str, title: &str) -> String {
@@ -474,17 +579,31 @@ mod tests {
     }
 
     impl Transport for FakeNet {
-        fn post_json(&self, url: &str, _h: &[(&str, String)], body: &[u8]) -> Result<Response, YtmError> {
+        fn post_json(
+            &self,
+            url: &str,
+            _h: &[(&str, String)],
+            body: &[u8],
+        ) -> Result<Response, YtmError> {
             let body = String::from_utf8_lossy(body);
             if url.contains("/search") {
-                let q = format!(r#"{{"responseContext":{{"visitorData":"V"}},"c":[{},{}]}}"#,
-                    track_json("AAAAAAAAAAA", "One"), track_json("BBBBBBBBBBB", "Two"));
+                let q = format!(
+                    r#"{{"responseContext":{{"visitorData":"V"}},"c":[{},{}]}}"#,
+                    track_json("AAAAAAAAAAA", "One"),
+                    track_json("BBBBBBBBBBB", "Two")
+                );
                 ok(q.into_bytes())
             } else if url.contains("/next") {
-                let item = |id: &str, t: &str| format!(
-                    r#"{{"playlistPanelVideoRenderer":{{"videoId":"{id}","title":{{"runs":[{{"text":"{t}"}}]}},"shortBylineText":{{"runs":[{{"text":"Artist"}}]}}}}}}"#);
-                let q = format!(r#"{{"responseContext":{{"visitorData":"V"}},"c":[{},{}]}}"#,
-                    item("AAAAAAAAAAA", "One"), item("CCCCCCCCCCC", "Three"));
+                let item = |id: &str, t: &str| {
+                    format!(
+                        r#"{{"playlistPanelVideoRenderer":{{"videoId":"{id}","title":{{"runs":[{{"text":"{t}"}}]}},"shortBylineText":{{"runs":[{{"text":"Artist"}}]}}}}}}"#
+                    )
+                };
+                let q = format!(
+                    r#"{{"responseContext":{{"visitorData":"V"}},"c":[{},{}]}}"#,
+                    item("AAAAAAAAAAA", "One"),
+                    item("CCCCCCCCCCC", "Three")
+                );
                 ok(q.into_bytes())
             } else if url.contains("get_search_suggestions") {
                 ok(br#"{"responseContext":{"visitorData":"V"}}"#.to_vec())
@@ -492,23 +611,36 @@ mod tests {
                 self.player_calls.fetch_add(1, Ordering::SeqCst);
                 let vision = body.contains("VISIONOS");
                 if vision && self.block_first_client.load(Ordering::SeqCst) {
-                    return ok(br#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"nope"}}"#.to_vec());
+                    return ok(
+                        br#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"nope"}}"#
+                            .to_vec(),
+                    );
                 }
                 let p = format!(
                     r#"{{"playabilityStatus":{{"status":"OK"}},"videoDetails":{{"lengthSeconds":"3"}},"streamingData":{{"adaptiveFormats":[
                     {{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":130000,"url":"mock://audio","contentLength":"{}"}}]}}}}"#,
-                    self.audio.len());
+                    self.audio.len()
+                );
                 ok(p.into_bytes())
             } else {
                 Err(YtmError::Network(format!("unexpected POST {url}")))
             }
         }
 
-        fn get(&self, url: &str, _h: &[(&str, String)], range: Option<(u64, u64)>) -> Result<Response, YtmError> {
+        fn get(
+            &self,
+            url: &str,
+            _h: &[(&str, String)],
+            range: Option<(u64, u64)>,
+        ) -> Result<Response, YtmError> {
             if url == "mock://audio" {
                 let (s, e) = range.unwrap();
                 let e = (e as usize + 1).min(self.audio.len());
-                return Ok(Response { status: 206, body: self.audio[s as usize..e].to_vec(), total_len: Some(self.audio.len() as u64) });
+                return Ok(Response {
+                    status: 206,
+                    body: self.audio[s as usize..e].to_vec(),
+                    total_len: Some(self.audio.len() as u64),
+                });
             }
             if url.contains("googleusercontent") || url.contains("ytimg") {
                 return ok(self.jpeg.clone());
@@ -535,7 +667,10 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("timed out waiting for {what}: status {:?}", p.snapshot().status());
+        panic!(
+            "timed out waiting for {what}: status {:?}",
+            p.snapshot().status()
+        );
     }
 
     /// Plays whatever is in the ring until the track ends, like a sound card.
@@ -559,7 +694,12 @@ mod tests {
         let net = fake(false);
         let notifies = Arc::new(AtomicUsize::new(0));
         let n2 = notifies.clone();
-        let p = Player::spawn(net, Arc::new(move || { n2.fetch_add(1, Ordering::SeqCst); }));
+        let p = Player::spawn(
+            net,
+            Arc::new(move || {
+                n2.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
 
         p.send(Cmd::Search("one".into()));
         wait_for(&p, "results", |v| v.results.len() == 2);
@@ -576,7 +716,8 @@ mod tests {
         // Track ends -> the radio queue's next song starts by itself.
         drain(&p);
         wait_for(&p, "next track", |v| {
-            v.track.as_ref().map(|t| t.id.as_str()) == Some("CCCCCCCCCCC") && v.status() == Status::Playing
+            v.track.as_ref().map(|t| t.id.as_str()) == Some("CCCCCCCCCCC")
+                && v.status() == Status::Playing
         });
         assert!(notifies.load(Ordering::SeqCst) > 4);
 
@@ -590,7 +731,8 @@ mod tests {
         // Previous at the start of a track goes back to the earlier song.
         p.send(Cmd::Prev);
         wait_for(&p, "previous", |v| {
-            v.track.as_ref().map(|t| t.id.as_str()) == Some("AAAAAAAAAAA") && v.status() == Status::Playing
+            v.track.as_ref().map(|t| t.id.as_str()) == Some("AAAAAAAAAAA")
+                && v.status() == Status::Playing
         });
         p.shutdown();
     }
@@ -599,7 +741,11 @@ mod tests {
     fn falls_back_to_second_client_when_first_is_refused() {
         let net = fake(true);
         let p = Player::spawn(net.clone(), Arc::new(|| {}));
-        p.send(Cmd::PlayTrack(Track { id: "AAAAAAAAAAA".into(), title: "One".into(), ..Default::default() }));
+        p.send(Cmd::PlayTrack(Track {
+            id: "AAAAAAAAAAA".into(),
+            title: "One".into(),
+            ..Default::default()
+        }));
         wait_for(&p, "playing", |v| v.status() == Status::Playing);
         assert!(net.player_calls.load(Ordering::SeqCst) >= 2);
         p.shutdown();
@@ -609,15 +755,28 @@ mod tests {
     fn unplayable_everywhere_ends_in_error_state() {
         struct Dead;
         impl Transport for Dead {
-            fn post_json(&self, _: &str, _: &[(&str, String)], _: &[u8]) -> Result<Response, YtmError> {
+            fn post_json(
+                &self,
+                _: &str,
+                _: &[(&str, String)],
+                _: &[u8],
+            ) -> Result<Response, YtmError> {
                 Ok(Response { status: 200, body: br#"{"playabilityStatus":{"status":"UNPLAYABLE","reason":"Video unavailable"}}"#.to_vec(), total_len: None })
             }
-            fn get(&self, _: &str, _: &[(&str, String)], _: Option<(u64, u64)>) -> Result<Response, YtmError> {
+            fn get(
+                &self,
+                _: &str,
+                _: &[(&str, String)],
+                _: Option<(u64, u64)>,
+            ) -> Result<Response, YtmError> {
                 Err(YtmError::Network("offline".into()))
             }
         }
         let p = Player::spawn(Arc::new(Dead), Arc::new(|| {}));
-        p.send(Cmd::PlayTrack(Track { id: "x".into(), ..Default::default() }));
+        p.send(Cmd::PlayTrack(Track {
+            id: "x".into(),
+            ..Default::default()
+        }));
         wait_for(&p, "error", |v| matches!(v.status(), Status::Error(_)));
         if let Status::Error(m) = p.snapshot().status() {
             assert!(m.contains("unavailable"), "{m}");

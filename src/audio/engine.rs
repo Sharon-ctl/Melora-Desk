@@ -46,6 +46,7 @@ pub struct Shared {
     cv: Condvar,
     frames: AtomicU64,
     base_ms: AtomicU64,
+    volume_bits: AtomicU64,
 }
 
 pub struct Popped {
@@ -72,6 +73,7 @@ impl Shared {
             cv: Condvar::new(),
             frames: AtomicU64::new(0),
             base_ms: AtomicU64::new(0),
+            volume_bits: AtomicU64::new(1.0f64.to_bits()),
         })
     }
 
@@ -126,6 +128,15 @@ impl Shared {
         self.m.lock().unwrap().generation
     }
 
+    pub fn set_volume(&self, value: f32) {
+        self.volume_bits
+            .store((value.clamp(0.0, 1.0) as f64).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn volume(&self) -> f32 {
+        f64::from_bits(self.volume_bits.load(Ordering::Relaxed)) as f32
+    }
+
     pub fn position(&self) -> f64 {
         let rate = self.m.lock().unwrap().rate.max(1) as f64;
         self.base_ms.load(Ordering::Relaxed) as f64 / 1000.0
@@ -170,7 +181,9 @@ impl Engine {
     /// (call [`Engine::set_playing`]).
     pub fn load(&self, src: Box<dyn MediaSource>) -> Result<LoadInfo, String> {
         let (rtx, rrx) = mpsc::channel();
-        self.tx.send(Cmd::Load(src, rtx)).map_err(|_| "engine stopped")?;
+        self.tx
+            .send(Cmd::Load(src, rtx))
+            .map_err(|_| "engine stopped")?;
         self.shared.cv.notify_all();
         rrx.recv().map_err(|_| "engine stopped".to_string())?
     }
@@ -234,7 +247,8 @@ fn decoder_thread(
         g.rate = rate;
         g.generation = g.generation.wrapping_add(1);
         sh.frames.store(0, Ordering::Relaxed);
-        sh.base_ms.store((base_secs * 1000.0) as u64, Ordering::Relaxed);
+        sh.base_ms
+            .store((base_secs * 1000.0) as u64, Ordering::Relaxed);
         sh.cv.notify_all();
     };
 
@@ -328,7 +342,11 @@ mod tests {
     use std::time::Instant;
 
     fn fixture() -> Box<dyn MediaSource> {
-        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tone.m4a")).unwrap();
+        let data = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/tone.m4a"
+        ))
+        .unwrap();
         let n = data.len() as u64;
         Box::new(RangedSource::new(MemFetch::new(data), n))
     }

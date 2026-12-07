@@ -6,6 +6,8 @@ Melora is a small native Windows music player that places a compact playback bar
 
 - Compact artwork and previous, play/pause, and next controls on the taskbar.
 - A flyout with larger artwork, track progress and seeking, transport controls, and song search.
+- Artwork on search results, search suggestions as you type, a volume slider, and a repeat toggle.
+- A lightweight settings dashboard with a GitHub release update check.
 - AAC audio decoding and Windows shared-mode audio output.
 - WinHTTP networking, Windows taskbar geometry, DPI-aware placement, and light/dark system colors.
 - A rounded settings dashboard for startup behavior, media keys, and progress updates.

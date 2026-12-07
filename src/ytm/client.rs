@@ -46,7 +46,13 @@ impl<T: Transport> YtmClient<T> {
         }
     }
 
-    fn post(&self, host: &str, path: &str, headers: Vec<(&str, String)>, body: &Value) -> Result<Value, YtmError> {
+    fn post(
+        &self,
+        host: &str,
+        path: &str,
+        headers: Vec<(&str, String)>,
+        body: &Value,
+    ) -> Result<Value, YtmError> {
         let url = format!("https://{host}/youtubei/v1/{path}?prettyPrint=false");
         let bytes = serde_json::to_vec(body).map_err(|e| YtmError::Parse(e.to_string()))?;
         let r: Response = self.t.post_json(&url, &headers, &bytes)?;
@@ -93,6 +99,26 @@ impl<T: Transport> YtmClient<T> {
         Ok(Vec::new())
     }
 
+    /// Lightweight anonymous search-as-you-type suggestions.
+    pub fn suggestions(&self, query: &str) -> Result<Vec<String>, YtmError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = json!({
+            "context": clients::web_remix_context(self.visitor().as_deref()),
+            "input": query,
+        });
+        let v = self.post(
+            MUSIC_HOST,
+            "music/get_search_suggestions",
+            self.music_headers(),
+            &body,
+        )?;
+        self.remember_visitor(&v);
+        Ok(parse::parse_suggestions(&v))
+    }
+
     /// Radio-style queue that follows `video_id` (what YouTube Music
     /// autoplays next).
     pub fn up_next(&self, video_id: &str) -> Result<Vec<Track>, YtmError> {
@@ -116,7 +142,12 @@ impl<T: Transport> YtmClient<T> {
             "context": clients::web_remix_context(None),
             "input": "a",
         });
-        let v = self.post(MUSIC_HOST, "music/get_search_suggestions", self.music_headers(), &body)?;
+        let v = self.post(
+            MUSIC_HOST,
+            "music/get_search_suggestions",
+            self.music_headers(),
+            &body,
+        )?;
         self.remember_visitor(&v);
         Ok(())
     }
@@ -150,7 +181,9 @@ impl<T: Transport> YtmClient<T> {
 
     /// Plain GET used for artwork.
     pub fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>, YtmError> {
-        let r = self.t.get(url, &[("User-Agent", WEB_REMIX_UA.to_owned())], None)?;
+        let r = self
+            .t
+            .get(url, &[("User-Agent", WEB_REMIX_UA.to_owned())], None)?;
         if !(200..300).contains(&r.status) {
             return Err(YtmError::Http(r.status));
         }
@@ -173,19 +206,51 @@ mod tests {
         fn new(answers: Vec<(u16, &str)>) -> Self {
             Self {
                 log: Mutex::new(vec![]),
-                answers: Mutex::new(answers.into_iter().map(|(c, b)| (c, b.to_owned())).rev().collect()),
+                answers: Mutex::new(
+                    answers
+                        .into_iter()
+                        .map(|(c, b)| (c, b.to_owned()))
+                        .rev()
+                        .collect(),
+                ),
             }
         }
     }
 
     impl Transport for Mock {
-        fn post_json(&self, url: &str, headers: &[(&str, String)], body: &[u8]) -> Result<Response, YtmError> {
-            let hdr = headers.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";");
-            self.log.lock().unwrap().push(format!("POST {url} [{hdr}] {}", String::from_utf8_lossy(body)));
-            let (status, body) = self.answers.lock().unwrap().pop().expect("unexpected request");
-            Ok(Response { status, body: body.into_bytes(), total_len: None })
+        fn post_json(
+            &self,
+            url: &str,
+            headers: &[(&str, String)],
+            body: &[u8],
+        ) -> Result<Response, YtmError> {
+            let hdr = headers
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            self.log.lock().unwrap().push(format!(
+                "POST {url} [{hdr}] {}",
+                String::from_utf8_lossy(body)
+            ));
+            let (status, body) = self
+                .answers
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("unexpected request");
+            Ok(Response {
+                status,
+                body: body.into_bytes(),
+                total_len: None,
+            })
         }
-        fn get(&self, _: &str, _: &[(&str, String)], _: Option<(u64, u64)>) -> Result<Response, YtmError> {
+        fn get(
+            &self,
+            _: &str,
+            _: &[(&str, String)],
+            _: Option<(u64, u64)>,
+        ) -> Result<Response, YtmError> {
             unreachable!()
         }
     }

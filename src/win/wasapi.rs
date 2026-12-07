@@ -86,7 +86,10 @@ fn pump(dev: &Device, shared: &Shared, scratch: &mut Vec<f32>) -> WinResult<()> 
         scratch.resize(room as usize * 2, 0.0);
         let got = shared.pop(scratch);
         let n = got.frames * 2;
-        out[..n].copy_from_slice(&scratch[..n]);
+        let volume = shared.volume();
+        for (dst, src) in out[..n].iter_mut().zip(&scratch[..n]) {
+            *dst = *src * volume;
+        }
         for s in &mut out[n..] {
             *s = 0.0;
         }

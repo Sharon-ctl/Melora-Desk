@@ -63,6 +63,32 @@ pub fn visitor_data(v: &Value) -> Option<String> {
     s(v, "/responseContext/visitorData")
 }
 
+/// Extract completion strings from the nested Innertube suggestions response.
+pub fn parse_suggestions(v: &Value) -> Vec<String> {
+    let mut renderers = Vec::new();
+    find_all(v, "searchSuggestionRenderer", &mut renderers);
+    let mut out = Vec::new();
+    for r in renderers {
+        let text = r
+            .pointer("/suggestion/runs")
+            .and_then(Value::as_array)
+            .map(|runs| {
+                runs.iter()
+                    .filter_map(|x| x.get("text").and_then(Value::as_str))
+                    .collect::<String>()
+            })
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| s(r, "/suggestion/simpleText"));
+        if let Some(text) = text {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&text)) {
+                out.push(text);
+            }
+        }
+    }
+    out.truncate(8);
+    out
+}
+
 /// Asks for a square JPEG of the given size from Google's image hosts.
 pub fn art_url_sized(url: &str, px: u32) -> String {
     let host_ok = url.contains("googleusercontent.com") || url.contains("ggpht.com");
@@ -131,7 +157,19 @@ pub fn parse_search(v: &Value) -> Vec<Track> {
         let art_url = last_thumbnail(
             item,
             "/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
-        );
+        )
+        .or_else(|| last_thumbnail(item, "/thumbnail/thumbnails"))
+        .or_else(|| {
+            let mut thumbs = Vec::new();
+            find_all(item, "thumbnails", &mut thumbs);
+            thumbs
+                .into_iter()
+                .filter_map(|a| a.as_array())
+                .filter_map(|a| a.last())
+                .filter_map(|t| t.get("url").and_then(Value::as_str))
+                .last()
+                .map(str::to_owned)
+        });
 
         if out.iter().any(|t| t.id == id) {
             continue;
@@ -153,7 +191,9 @@ pub fn parse_next(v: &Value) -> Vec<Track> {
 
     let mut out: Vec<Track> = Vec::new();
     for item in items {
-        let Some(id) = s(item, "/videoId") else { continue };
+        let Some(id) = s(item, "/videoId") else {
+            continue;
+        };
         let Some(title) = run_texts(item.get("title")).into_iter().next() else {
             continue;
         };
@@ -194,7 +234,12 @@ pub fn parse_player(
     let status = s(v, "/playabilityStatus/status").unwrap_or_default();
     if status != "OK" {
         let reason = s(v, "/playabilityStatus/reason")
-            .or_else(|| s(v, "/playabilityStatus/errorScreen/playerErrorMessageRenderer/reason/simpleText"))
+            .or_else(|| {
+                s(
+                    v,
+                    "/playabilityStatus/errorScreen/playerErrorMessageRenderer/reason/simpleText",
+                )
+            })
             .unwrap_or(status);
         return Err(YtmError::Unplayable(reason));
     }
@@ -230,10 +275,13 @@ pub fn parse_player(
     let url = f["url"].as_str().unwrap().to_owned();
     let content_length = f
         .get("contentLength")
-        .and_then(|c| c.as_str().and_then(|s| s.parse().ok()).or_else(|| c.as_u64()))
+        .and_then(|c| {
+            c.as_str()
+                .and_then(|s| s.parse().ok())
+                .or_else(|| c.as_u64())
+        })
         .unwrap_or(0);
-    let duration = s(v, "/videoDetails/lengthSeconds")
-        .and_then(|d| d.parse::<f64>().ok());
+    let duration = s(v, "/videoDetails/lengthSeconds").and_then(|d| d.parse::<f64>().ok());
     Ok(Stream {
         url,
         content_length,
@@ -341,7 +389,10 @@ mod tests {
         }
         let v = json!({"playabilityStatus": {"status": "OK"}, "streamingData": {"adaptiveFormats": [
             {"itag": 140, "mimeType": "audio/mp4", "signatureCipher": "s=abc"}]}});
-        assert!(matches!(parse_player(&v, "X", "ua"), Err(YtmError::NoStream)));
+        assert!(matches!(
+            parse_player(&v, "X", "ua"),
+            Err(YtmError::NoStream)
+        ));
     }
 
     #[test]

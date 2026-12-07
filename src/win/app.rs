@@ -17,12 +17,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::bar::Bar;
+use super::dashboard::Dashboard;
 use super::flyout::Flyout;
 use super::http::WinHttp;
 use super::taskbar::{self, TaskbarInfo};
 use super::theme::Theme;
 use super::util::{pcwstr, wide};
 use super::wasapi;
+use super::settings::Settings;
 use crate::layout::{Edge, Hit};
 use crate::player::{Cmd, Player, Status};
 
@@ -37,6 +39,9 @@ const TIMER_SAFETY: usize = 3;
 const HK_PLAY: i32 = 1;
 const HK_NEXT: i32 = 2;
 const HK_PREV: i32 = 3;
+const HK_MEDIA_PLAY: u32 = 0xB3;
+const HK_MEDIA_NEXT: u32 = 0xB0;
+const HK_MEDIA_PREV: u32 = 0xB1;
 
 static CTRL: AtomicIsize = AtomicIsize::new(0);
 static TB_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -52,6 +57,9 @@ pub struct App {
     pub tb: Cell<Option<TaskbarInfo>>,
     pub bar: Bar,
     pub flyout: Flyout,
+    pub dashboard: Dashboard,
+    pub settings: Cell<Settings>,
+    hotkeys_registered: Cell<bool>,
     hooks: RefCell<Vec<HWINEVENTHOOK>>,
     hooked_pid: Cell<u32>,
     last_status: RefCell<Option<Status>>,
@@ -82,6 +90,64 @@ impl App {
             Hit::Next => self.player.send(Cmd::Next),
             Hit::Art => self.flyout.toggle(self),
         }
+    }
+
+    pub fn startup_enabled(&self) -> bool {
+        autostart_enabled()
+    }
+
+    pub fn set_startup_enabled(&self, enabled: bool) -> bool {
+        let result = set_autostart(enabled);
+        self.dashboard.invalidate();
+        result
+    }
+
+    pub fn set_media_keys(&self, enabled: bool) -> bool {
+        let ctrl = self.ctrl.get();
+        if ctrl.0.is_null() {
+            return false;
+        }
+        if enabled && !self.hotkeys_registered.get() {
+            let mut registered = Vec::new();
+            for (id, key) in [
+                (HK_PLAY, HK_MEDIA_PLAY),
+                (HK_NEXT, HK_MEDIA_NEXT),
+                (HK_PREV, HK_MEDIA_PREV),
+            ] {
+                if unsafe { RegisterHotKey(Some(ctrl), id, HOT_KEY_MODIFIERS(0), key) }.is_err() {
+                    unsafe {
+                        for registered_id in registered {
+                            let _ = UnregisterHotKey(Some(ctrl), registered_id);
+                        }
+                    }
+                    return false;
+                }
+                registered.push(id);
+            }
+            self.hotkeys_registered.set(true);
+        } else if !enabled && self.hotkeys_registered.get() {
+            unsafe {
+                for id in [HK_PLAY, HK_NEXT, HK_PREV] {
+                    let _ = UnregisterHotKey(Some(ctrl), id);
+                }
+            }
+            self.hotkeys_registered.set(false);
+        }
+        let mut settings = self.settings.get();
+        settings.media_keys = enabled;
+        settings.save();
+        self.settings.set(settings);
+        self.dashboard.invalidate();
+        true
+    }
+
+    pub fn set_smooth_progress(&self, enabled: bool) {
+        let mut settings = self.settings.get();
+        settings.smooth_progress = enabled;
+        settings.save();
+        self.settings.set(settings);
+        self.flyout.refresh_timer(self);
+        self.dashboard.invalidate();
     }
 
     pub fn schedule_trim(&self) {
@@ -143,6 +209,8 @@ impl App {
         STATE_PENDING.store(false, Ordering::Release);
         self.bar.redraw(self);
         self.flyout.invalidate();
+        self.flyout.refresh_timer(self);
+        self.dashboard.invalidate();
         let st = self.player.snapshot().status();
         let changed = self.last_status.borrow().as_ref() != Some(&st);
         if changed {
@@ -184,13 +252,16 @@ fn autostart_enabled() -> bool {
     }
 }
 
-fn set_autostart(on: bool) {
+fn set_autostart(on: bool) -> bool {
     unsafe {
         let sub = wide(RUN_KEY);
         let name = wide("Melora");
         if on {
             let mut buf = [0u16; 520];
             let n = GetModuleFileNameW(None, &mut buf) as usize;
+            if n == 0 || n >= buf.len() {
+                return false;
+            }
             let mut path: Vec<u16> = vec![b'"' as u16];
             path.extend_from_slice(&buf[..n]);
             path.push(b'"' as u16);
@@ -198,11 +269,15 @@ fn set_autostart(on: bool) {
             let mut key = HKEY::default();
             if RegOpenKeyExW(HKEY_CURRENT_USER, pcwstr(&sub), None, KEY_SET_VALUE, &mut key) == ERROR_SUCCESS {
                 let bytes = std::slice::from_raw_parts(path.as_ptr() as *const u8, path.len() * 2);
-                let _ = RegSetValueExW(key, pcwstr(&name), None, REG_SZ, Some(bytes));
+                let result = RegSetValueExW(key, pcwstr(&name), None, REG_SZ, Some(bytes));
                 let _ = RegCloseKey(key);
+                result == ERROR_SUCCESS
+            } else {
+                false
             }
         } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, pcwstr(&sub), pcwstr(&name));
+            let result = RegDeleteKeyValueW(HKEY_CURRENT_USER, pcwstr(&sub), pcwstr(&name));
+            result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND
         }
     }
 }
@@ -211,10 +286,11 @@ pub fn context_menu(app: &App, owner: HWND, edge: Edge) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open player"));
+        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Settings..."));
         let flags = if autostart_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(menu, flags, 2, w!("Start with Windows"));
+        let _ = AppendMenuW(menu, flags, 3, w!("Start with Windows"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Quit Melora"));
+        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Quit Melora"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(owner);
@@ -227,8 +303,11 @@ pub fn context_menu(app: &App, owner: HWND, edge: Edge) {
         let _ = DestroyMenu(menu);
         match cmd.0 {
             1 => app.flyout.show(app),
-            2 => set_autostart(!autostart_enabled()),
-            3 => app.quit(),
+            2 => app.dashboard.show(app),
+            3 => {
+                let _ = app.set_startup_enabled(!autostart_enabled());
+            }
+            4 => app.quit(),
             _ => {}
         }
     }
@@ -346,6 +425,9 @@ pub fn run() {
             tb: Cell::new(None),
             bar: Bar::new(),
             flyout: Flyout::new(),
+            dashboard: Dashboard::new(),
+            settings: Cell::new(Settings::load()),
+            hotkeys_registered: Cell::new(false),
             hooks: RefCell::new(Vec::new()),
             hooked_pid: Cell::new(0),
             last_status: RefCell::new(None),
@@ -371,10 +453,8 @@ pub fn run() {
 
         app.bar.create(hinst);
         app.flyout.create(hinst);
-
-        for (id, vk) in [(HK_PLAY, 0xB3u32), (HK_NEXT, 0xB0), (HK_PREV, 0xB1)] {
-            let _ = RegisterHotKey(Some(ctrl), id, HOT_KEY_MODIFIERS(0), vk);
-        }
+        app.dashboard.create(hinst);
+        let _ = app.set_media_keys(app.settings.get().media_keys);
         SetTimer(Some(ctrl), TIMER_SAFETY, 15_000, None);
 
         app.relayout();

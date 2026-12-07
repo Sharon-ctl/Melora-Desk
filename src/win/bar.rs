@@ -247,7 +247,7 @@ fn draw(c: &mut Canvas, l: &BarLayout, v: &View, theme: &Theme, hover: Option<Hi
     let idle = v.track.is_none();
     let alpha = if idle { 110 } else { 255 };
     let ink = theme.icon().with_alpha(alpha);
-    let btn = |c: &mut Canvas, r: Rect, hit: Hit| {
+    for (r, hit) in [(l.prev, Hit::Prev), (l.next, Hit::Next)] {
         let bg = if pressed == Some(hit) {
             Some(theme.pressed())
         } else if hover == Some(hit) {
@@ -256,18 +256,23 @@ fn draw(c: &mut Canvas, l: &BarLayout, v: &View, theme: &Theme, hover: Option<Hi
             None
         };
         if let Some(bg) = bg {
-            c.fill_round_rect(r, r.w as f32 * 0.28, bg);
+            c.fill_round_rect(r, r.w as f32 / 2.0, bg);
         }
-    };
-    btn(c, l.prev, Hit::Prev);
-    icons::prev(c, l.prev, ink);
-    btn(c, l.play, Hit::Play);
-    match v.status() {
-        Status::Playing => icons::pause(c, l.play, ink),
-        Status::Loading => icons::pause(c, l.play, ink.with_alpha(120)),
-        _ => icons::play(c, l.play, ink),
     }
-    btn(c, l.next, Hit::Next);
+    icons::prev(c, l.prev, ink);
+    let play_bg = if pressed == Some(Hit::Play) {
+        theme.accent_ui().mix(theme.fg(), 0.18)
+    } else if hover == Some(Hit::Play) {
+        theme.accent_ui().mix(theme.fg(), 0.1)
+    } else {
+        theme.accent_ui()
+    };
+    c.fill_round_rect(l.play, l.play.w as f32 / 2.0, play_bg);
+    match v.status() {
+        Status::Playing => icons::pause(c, l.play, Color::rgb(255, 255, 255)),
+        Status::Loading => icons::pause(c, l.play, Color::rgba(255, 255, 255, 180)),
+        _ => icons::play(c, l.play, Color::rgb(255, 255, 255)),
+    }
     icons::next(c, l.next, ink);
 }
 

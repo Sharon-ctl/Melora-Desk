@@ -33,10 +33,40 @@ jobs:
           "{0} bytes" -f $f.Length
           $f.VersionInfo | Format-List ProductName, FileDescription, FileVersion
 
+      - name: Prepare Visual C++ runtimes and build installer
+        shell: pwsh
+        run: |
+          $redist = Join-Path $PWD "installer\redist"
+          New-Item -ItemType Directory -Force -Path $redist | Out-Null
+          Invoke-WebRequest "https://aka.ms/vc14/vc_redist.x86.exe" -OutFile (Join-Path $redist "vc_redist.x86.exe")
+          Invoke-WebRequest "https://aka.ms/vc14/vc_redist.x64.exe" -OutFile (Join-Path $redist "vc_redist.x64.exe")
+          foreach ($package in Get-ChildItem $redist -Filter "*.exe") {
+            $signature = Get-AuthenticodeSignature $package.FullName
+            if ($signature.Status -ne "Valid") { throw "Invalid Microsoft signature: $($package.Name)" }
+          }
+          $version = (Select-String '^version = "(.+)"$' Cargo.toml).Matches[0].Groups[1].Value
+          $programFilesX86 = [Environment]::GetFolderPath("ProgramFilesX86")
+          $compiler = @(
+            (Join-Path $programFilesX86 "Inno Setup 6\ISCC.exe"),
+            (Join-Path $programFilesX86 "Inno Setup 7\ISCC.exe")
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $compiler) {
+            choco install innosetup --yes --no-progress
+            $compiler = @(
+              (Join-Path $programFilesX86 "Inno Setup 6\ISCC.exe"),
+              (Join-Path $programFilesX86 "Inno Setup 7\ISCC.exe")
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $compiler) { throw "Inno Setup compiler was not found" }
+          & $compiler "/DAppVersion=$version" "installer\Melora.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+
       - uses: actions/upload-artifact@v4
         with:
           name: Melora-Windows-x64
-          path: target/release/Melora.exe
+          path: |
+            target/release/Melora.exe
+            dist/Melora-Setup-v*.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -44,7 +74,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/Melora.exe
+          files: |
+            target/release/Melora.exe
+            dist/Melora-Setup-v*.exe
           generate_release_notes: true
 
   linux-core:

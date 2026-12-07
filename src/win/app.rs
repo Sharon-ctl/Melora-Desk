@@ -107,14 +107,26 @@ impl App {
                     .get(
                         "https://api.github.com/repos/Sharon-ctl/Melora-Desk/releases/latest",
                         &[
-                            ("User-Agent", "Melora".into()),
+                            (
+                                "User-Agent",
+                                format!(
+                                    "Melora-Desk/{} (+https://github.com/Sharon-ctl/Melora-Desk)",
+                                    env!("CARGO_PKG_VERSION")
+                                ),
+                            ),
                             ("Accept", "application/vnd.github+json".into()),
                         ],
                         None,
                     )
                     .map_err(|e| e.to_string())?;
                 if !(200..300).contains(&response.status) {
-                    return Err(format!("Update check returned HTTP {}", response.status));
+                    let detail = serde_json::from_slice::<serde_json::Value>(&response.body)
+                        .ok()
+                        .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned));
+                    return Err(detail.map_or_else(
+                        || format!("GitHub returned HTTP {}", response.status),
+                        |message| format!("GitHub HTTP {}: {message}", response.status),
+                    ));
                 }
                 let json: serde_json::Value =
                     serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
@@ -131,7 +143,7 @@ impl App {
                     1usize,
                     format!("Melora is up to date (v{})", env!("CARGO_PKG_VERSION")),
                 ),
-                Err(_) => (3usize, "Couldn't check for updates".into()),
+                Err(error) => (3usize, format!("Update check failed: {error}")),
             };
             let boxed = Box::into_raw(Box::new(text));
             unsafe {

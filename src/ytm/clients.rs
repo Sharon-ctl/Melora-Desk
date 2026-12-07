@@ -30,17 +30,19 @@ pub const VISIONOS: Profile = Profile {
     host: "www.youtube.com",
 };
 
-/// Fallback. Older versions still work for some videos; newer ones get 403.
-pub const ANDROID_VR: Profile = Profile {
-    name: "ANDROID_VR",
-    version: "1.60.19",
-    id: 28,
-    user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+/// Fallback for videos the VisionOS client cannot serve. This client returns
+/// MP4/AAC formats and is kept aligned with yt-dlp's current client table.
+pub const IOS_PRODUCER: Profile = Profile {
+    name: "IOS_PRODUCER",
+    version: "0.147.945",
+    id: 92,
+    user_agent:
+        "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
     host: "www.youtube.com",
 };
 
 /// Order in which stream clients are tried.
-pub const STREAM_PROFILES: [Profile; 2] = [VISIONOS, ANDROID_VR];
+pub const STREAM_PROFILES: [Profile; 2] = [VISIONOS, IOS_PRODUCER];
 
 /// YouTube Music web client, used for search and the "up next" queue.
 pub const WEB_REMIX_UA: &str =
@@ -79,16 +81,16 @@ pub fn stream_context(p: &Profile, visitor: Option<&str>) -> Value {
             "osName": "visionOS",
             "osVersion": "26.5.23O471",
         }),
-        _ => json!({
-            "clientName": p.name,
+        "IOS_PRODUCER" => json!({
+            "clientName": "IOS_PRODUCER",
             "clientVersion": p.version,
-            "deviceMake": "Oculus",
-            "deviceModel": "Quest 3",
-            "androidSdkVersion": 32,
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
             "userAgent": p.user_agent,
-            "osName": "Android",
-            "osVersion": "12L",
+            "osName": "iPhone",
+            "osVersion": "18.3.2.22D82",
         }),
+        _ => unreachable!("unsupported streaming client"),
     };
     client["hl"] = json!("en");
     client["gl"] = json!("US");
@@ -115,8 +117,8 @@ mod tests {
         let c = stream_context(&VISIONOS, Some("abc"));
         assert_eq!(c["client"]["visitorData"], "abc");
         assert_eq!(c["client"]["clientName"], "VISIONOS");
-        let c = stream_context(&ANDROID_VR, None);
-        assert_eq!(c["client"]["androidSdkVersion"], 32);
+        let c = stream_context(&IOS_PRODUCER, None);
+        assert_eq!(c["client"]["clientName"], "IOS_PRODUCER");
         assert!(c["client"].get("visitorData").is_none());
     }
 }

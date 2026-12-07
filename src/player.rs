@@ -506,6 +506,7 @@ impl Worker {
         }
 
         let mut last_err = YtmError::NoStream;
+        let mut verification_err = None;
         for attempt in 0..self.client.profile_count() {
             match self.open_stream(&track, attempt) {
                 Ok(duration) => {
@@ -525,11 +526,20 @@ impl Worker {
                     }
                     return;
                 }
-                Err(e) => last_err = e,
+                Err(e) => {
+                    if let YtmError::Unplayable(reason) = &e {
+                        let reason = reason.to_ascii_lowercase();
+                        if reason.contains("sign in") || reason.contains("not a bot") {
+                            verification_err = Some(e.clone());
+                        }
+                    }
+                    last_err = e;
+                }
             }
         }
         self.engine.stop();
-        self.update(|v| v.status = Some(Status::Error(last_err.to_string())));
+        let error = verification_err.unwrap_or(last_err);
+        self.update(|v| v.status = Some(Status::Error(error.to_string())));
     }
 
     fn open_stream(&self, track: &Track, attempt: usize) -> Result<Option<f64>, YtmError> {

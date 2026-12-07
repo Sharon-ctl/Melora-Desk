@@ -84,6 +84,7 @@ struct State {
     tracking: bool,
     notice: Option<String>,
     update_available: bool,
+    update_checking: bool,
 }
 
 pub struct Dashboard {
@@ -135,6 +136,7 @@ impl Dashboard {
                 tracking: false,
                 notice: None,
                 update_available: false,
+                update_checking: false,
             }),
         }
     }
@@ -219,6 +221,7 @@ impl Dashboard {
         if let Some(value) = available {
             state.update_available = value;
         }
+        state.update_checking = notice == "Checking for updates…";
         state.notice = Some(notice);
         drop(state);
         self.invalidate();
@@ -264,6 +267,7 @@ impl Dashboard {
         let view = app.player.snapshot();
         let mut state = self.state.borrow_mut();
         let update_available = state.update_available;
+        let update_checking = state.update_checking;
         let layout = state.layout;
         if state
             .surf
@@ -426,7 +430,13 @@ impl Dashboard {
                 if hit == 4 {
                     c.fill_round_rect(sw, s(13) as f32, theme.accent_ui());
                     labels.push(Text {
-                        value: if update_available { "Open" } else { "Check" }.into(),
+                        value: if update_checking {
+                            "…".into()
+                        } else if update_available {
+                            "Open".into()
+                        } else {
+                            "Check".into()
+                        },
                         rect: sw,
                         font: 2,
                         color: Color::rgb(255, 255, 255),
@@ -595,18 +605,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
                 Some(3) => app.set_smooth_progress(!app.settings.get().smooth_progress),
                 Some(4) => {
-                    if dashboard.state.borrow().update_available {
-                        let url = wide("https://github.com/Sharon-ctl/Melora-Desk/releases/latest");
-                        let _ = ShellExecuteW(
-                            Some(hwnd),
-                            w!("open"),
-                            PCWSTR(url.as_ptr()),
-                            PCWSTR::null(),
-                            PCWSTR::null(),
-                            SW_SHOWNORMAL,
-                        );
-                    } else {
-                        app.check_for_updates();
+                    let (checking, available) = {
+                        let state = dashboard.state.borrow();
+                        (state.update_checking, state.update_available)
+                    };
+                    if !checking {
+                        if available {
+                            let url =
+                                wide("https://github.com/Sharon-ctl/Melora-Desk/releases/latest");
+                            let _ = ShellExecuteW(
+                                Some(hwnd),
+                                w!("open"),
+                                PCWSTR(url.as_ptr()),
+                                PCWSTR::null(),
+                                PCWSTR::null(),
+                                SW_SHOWNORMAL,
+                            );
+                        } else {
+                            app.check_for_updates();
+                        }
                     }
                 }
                 _ => {}

@@ -191,7 +191,7 @@ pub fn place_flyout(
 // ---------------------------------------------------------------- flyout
 
 pub const FLYOUT_W: i32 = 300;
-pub const FLYOUT_H: i32 = 514;
+pub const FLYOUT_H: i32 = 508;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlyoutLayout {
@@ -206,6 +206,7 @@ pub struct FlyoutLayout {
     pub prev: Rect,
     pub play: Rect,
     pub next: Rect,
+    pub shuffle: Rect,
     pub search: Rect,
     pub volume: Rect,
     pub repeat: Rect,
@@ -224,15 +225,18 @@ pub fn flyout_layout(dpi: u32) -> FlyoutLayout {
     let progress = Rect::new(pad, artist.bottom() + s(14), art_sz, s(4));
     let time_l = Rect::new(pad, progress.bottom() + s(6), s(60), s(16));
     let time_r = Rect::new(w - pad - s(60), progress.bottom() + s(6), s(60), s(16));
-    let btn = s(40);
+    let btn = s(34);
     let by = time_l.bottom() + s(4);
-    let cx = w / 2;
-    let play = Rect::new(cx - btn / 2, by, btn, btn);
-    let prev = Rect::new(play.x - btn - s(14), by, btn, btn);
-    let next = Rect::new(play.right() + s(14), by, btn, btn);
+    let gap = s(8);
+    let total = btn * 5 + gap * 4;
+    let first = (w - total) / 2;
+    let shuffle = Rect::new(first, by, btn, btn);
+    let prev = Rect::new(shuffle.right() + gap, by, btn, btn);
+    let play = Rect::new(prev.right() + gap, by, btn, btn);
+    let next = Rect::new(play.right() + gap, by, btn, btn);
     let controls_y = play.bottom() + s(8);
-    let repeat = Rect::new(w - pad - s(52), controls_y, s(52), s(28));
-    let volume = Rect::new(pad, controls_y + s(4), w - 2 * pad - s(64), s(20));
+    let repeat = Rect::new(next.right() + gap, by, btn, btn);
+    let volume = Rect::new(pad + s(25), controls_y + s(4), s(80), s(16));
     let search = Rect::new(pad, controls_y + s(38), art_sz, s(32));
     let h = search.bottom() + s(14);
     FlyoutLayout {
@@ -247,6 +251,7 @@ pub fn flyout_layout(dpi: u32) -> FlyoutLayout {
         prev,
         play,
         next,
+        shuffle,
         search,
         volume,
         repeat,

@@ -4,14 +4,15 @@
 //! blocks on the network. The UI reads a [`View`] snapshot and is told to
 //! repaint through the `notify` callback.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crate::art;
 use crate::audio::engine::{Engine, EngineEvent};
 use crate::audio::ranged::{RangeFetch, RangedSource};
-use crate::canvas::Image;
+use crate::canvas::{Color, Image};
 use crate::ytm::parse::{art_url_sized, video_thumb_url};
 use crate::ytm::{Stream, Track, Transport, YtmClient, YtmError};
 
@@ -39,9 +40,15 @@ pub struct View {
     pub result_art: Vec<Option<Arc<Image>>>,
     pub suggestions: Vec<String>,
     pub repeat: bool,
+    pub shuffle: bool,
     pub searching: bool,
+    pub suggestions_loading: bool,
+    pub suggestion_error: Option<String>,
+    pub suggestion_query: String,
     pub search_error: Option<String>,
+    pub search_query: String,
     pub art: Option<Arc<Image>>,
+    pub art_accent: Option<Color>,
 }
 
 impl View {
@@ -61,6 +68,7 @@ pub enum Cmd {
     Prev,
     Seek(f64),
     SetRepeat(bool),
+    SetShuffle(bool),
     Ended,
     Failed(String),
     Quit,
@@ -71,6 +79,7 @@ pub struct Player {
     pub view: Arc<Mutex<View>>,
     pub engine: Arc<Engine>,
     handle: Mutex<Option<thread::JoinHandle<()>>>,
+    suggestions: Arc<SuggestionService>,
 }
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -88,8 +97,10 @@ impl Player {
             });
         })));
 
+        let client = Arc::new(YtmClient::new(net));
+        let suggestions = SuggestionService::spawn(client.clone(), view.clone(), notify.clone());
         let mut worker = Worker {
-            client: Arc::new(YtmClient::new(net)),
+            client,
             engine: engine.clone(),
             view: view.clone(),
             notify,
@@ -99,6 +110,8 @@ impl Player {
             art_gen: Arc::new(Mutex::new(0)),
             result_gen: Arc::new(Mutex::new(0)),
             repeat: false,
+            shuffle: false,
+            suggestions: suggestions.clone(),
         };
         let handle = thread::Builder::new()
             .name("melora-player".into())
@@ -111,6 +124,7 @@ impl Player {
             view,
             engine,
             handle: Mutex::new(Some(handle)),
+            suggestions,
         }
     }
 
@@ -128,6 +142,7 @@ impl Player {
 
     pub fn shutdown(&self) {
         let _ = self.tx.send(Cmd::Quit);
+        self.suggestions.shutdown();
         if let Some(h) = self.handle.lock().unwrap().take() {
             let _ = h.join();
         }
@@ -146,6 +161,99 @@ struct Worker {
     art_gen: Arc<Mutex<u64>>,
     result_gen: Arc<Mutex<u64>>,
     repeat: bool,
+    shuffle: bool,
+    suggestions: Arc<SuggestionService>,
+}
+
+struct SuggestionState {
+    generation: u64,
+    pending: Option<String>,
+    closed: bool,
+}
+
+struct SuggestionService {
+    state: Mutex<SuggestionState>,
+    wake: Condvar,
+    available: AtomicBool,
+}
+
+impl SuggestionService {
+    fn spawn(
+        client: Arc<YtmClient<Arc<dyn Transport>>>,
+        view: Arc<Mutex<View>>,
+        notify: Notify,
+    ) -> Arc<Self> {
+        let service = Arc::new(Self {
+            state: Mutex::new(SuggestionState {
+                generation: 0,
+                pending: None,
+                closed: false,
+            }),
+            wake: Condvar::new(),
+            available: AtomicBool::new(false),
+        });
+        let worker_service = service.clone();
+        let spawned = thread::Builder::new()
+            .name("melora-suggestions".into())
+            .stack_size(256 * 1024)
+            .spawn(move || loop {
+                let (generation, query) = {
+                    let mut state = worker_service.state.lock().unwrap();
+                    while state.pending.is_none() && !state.closed {
+                        state = worker_service.wake.wait(state).unwrap();
+                    }
+                    if state.closed {
+                        return;
+                    }
+                    (state.generation, state.pending.take().unwrap())
+                };
+                let response = client.suggestions(&query);
+                let (suggestions, error) = match response {
+                    Ok(values) => (values, None),
+                    Err(error) => (Vec::new(), Some(error.to_string())),
+                };
+                let state = worker_service.state.lock().unwrap();
+                if state.generation != generation || state.closed {
+                    continue;
+                }
+                drop(state);
+                if let Ok(mut v) = view.lock() {
+                    if v.suggestion_query.eq_ignore_ascii_case(&query) {
+                        v.suggestions = suggestions;
+                        v.suggestion_error = error;
+                        v.suggestions_loading = false;
+                    }
+                }
+                notify();
+            });
+        service.available.store(spawned.is_ok(), Ordering::Release);
+        service
+    }
+
+    fn request(&self, query: String) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || !self.available.load(Ordering::Acquire) {
+            return false;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = Some(query);
+        self.wake.notify_one();
+        true
+    }
+
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = None;
+        self.wake.notify_one();
+    }
+
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        state.pending = None;
+        self.wake.notify_one();
+    }
 }
 
 impl Worker {
@@ -165,10 +273,13 @@ impl Worker {
                 Cmd::Search(q) => self.search(&q),
                 Cmd::Suggest(q) => self.suggest(&q),
                 Cmd::ClearResults => self.update(|v| {
+                    self.suggestions.cancel();
                     v.results.clear();
                     v.result_art.clear();
                     v.suggestions.clear();
                     v.search_error = None;
+                    v.suggestions_loading = false;
+                    v.suggestion_error = None;
                 }),
                 Cmd::PlayTrack(t) => self.start_queue(t),
                 Cmd::PlayResult(i) => {
@@ -191,6 +302,10 @@ impl Worker {
                     self.repeat = value;
                     self.update(|v| v.repeat = value);
                 }
+                Cmd::SetShuffle(value) => {
+                    self.shuffle = value;
+                    self.update(|v| v.shuffle = value);
+                }
                 Cmd::Ended => {
                     if self.status() == Status::Playing {
                         if self.repeat {
@@ -207,10 +322,14 @@ impl Worker {
     }
 
     fn search(&mut self, q: &str) {
+        self.suggestions.cancel();
         self.update(|v| {
             v.searching = true;
             v.search_error = None;
             v.suggestions.clear();
+            v.suggestions_loading = false;
+            v.suggestion_error = None;
+            v.search_query = q.trim().to_owned();
         });
         let r = self.client.search(q);
         self.update(|v| {
@@ -219,6 +338,8 @@ impl Worker {
                 Ok(mut t) => {
                     t.truncate(MAX_RESULTS);
                     v.suggestions.clear();
+                    v.suggestions_loading = false;
+                    v.suggestion_error = None;
                     v.result_art = vec![None; t.len()];
                     if t.is_empty() {
                         v.search_error = Some("No results".into());
@@ -240,8 +361,11 @@ impl Worker {
 
     fn suggest(&mut self, q: &str) {
         if q.trim().is_empty() {
+            self.suggestions.cancel();
             self.update(|v| {
                 v.suggestions.clear();
+                v.suggestions_loading = false;
+                v.suggestion_error = None;
                 v.results.clear();
                 v.result_art.clear();
                 v.search_error = None;
@@ -252,12 +376,17 @@ impl Worker {
             v.results.clear();
             v.result_art.clear();
             v.suggestions.clear();
+            v.suggestions_loading = true;
+            v.suggestion_error = None;
+            v.suggestion_query = q.trim().to_owned();
             v.search_error = None;
         });
-        let response = self.client.suggestions(q).unwrap_or_default();
-        self.update(|v| {
-            v.suggestions = response;
-        });
+        if !self.suggestions.request(q.trim().to_owned()) {
+            self.update(|v| {
+                v.suggestions_loading = false;
+                v.suggestion_error = Some("Suggestions could not be started".into());
+            });
+        }
     }
 
     fn start_queue(&mut self, t: Track) {
@@ -293,7 +422,16 @@ impl Worker {
             self.extend_queue();
         }
         if self.idx + 1 < self.queue.len() {
-            self.idx += 1;
+            if self.shuffle {
+                let remaining = self.queue.len() - self.idx - 1;
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos() as usize;
+                self.idx += 1 + seed % remaining;
+            } else {
+                self.idx += 1;
+            }
             self.play_current(None);
         } else {
             self.engine.stop();
@@ -360,6 +498,7 @@ impl Worker {
             v.track = Some(track.clone());
             if resume_at.is_none() {
                 v.art = None;
+                v.art_accent = None;
             }
         });
         if resume_at.is_none() {
@@ -443,7 +582,11 @@ impl Worker {
                     if *gen_cell.lock().unwrap() != gen {
                         return;
                     }
-                    view.lock().unwrap().art = Some(Arc::new(img));
+                    let accent = art::accent(&img);
+                    let mut v = view.lock().unwrap();
+                    v.art = Some(Arc::new(img));
+                    v.art_accent = Some(accent);
+                    drop(v);
                     notify();
                     return;
                 }

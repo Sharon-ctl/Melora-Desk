@@ -123,7 +123,11 @@ impl Bar {
         let tb = app.tb.get();
         match tb {
             Some(t) if t.usable => {
-                let thickness = if t.edge.vertical() { t.rect.w } else { t.rect.h };
+                let thickness = if t.edge.vertical() {
+                    t.rect.w
+                } else {
+                    t.rect.h
+                };
                 let layout = bar_layout(t.edge, thickness);
                 let rect = place_bar(t.edge, t.rect, t.tray, &layout, scale(4, t.dpi));
                 {
@@ -143,7 +147,15 @@ impl Bar {
                     if show {
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     }
-                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
                 }
             }
             _ => self.hide(),
@@ -186,7 +198,10 @@ impl Bar {
         }
         unsafe {
             let _ = GdiFlush();
-            let pt = POINT { x: rect.x, y: rect.y };
+            let pt = POINT {
+                x: rect.x,
+                y: rect.y,
+            };
             let sz = SIZE { cx: w, cy: h };
             let src = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION {
@@ -227,7 +242,14 @@ impl Bar {
     }
 }
 
-fn draw(c: &mut Canvas, l: &BarLayout, v: &View, theme: &Theme, hover: Option<Hit>, pressed: Option<Hit>) {
+fn draw(
+    c: &mut Canvas,
+    l: &BarLayout,
+    v: &View,
+    theme: &Theme,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+) {
     // Alpha 1 keeps the whole bar hit-testable while staying invisible.
     c.clear(Color::rgba(0, 0, 0, 1));
 
@@ -236,8 +258,7 @@ fn draw(c: &mut Canvas, l: &BarLayout, v: &View, theme: &Theme, hover: Option<Hi
     match &v.art {
         Some(img) => c.draw_image(img, l.art, radius),
         None => {
-            c.fill_round_rect(l.art, radius, theme.accent.mix(Color::rgb(0, 0, 0), 0.25));
-            icons::note(c, l.art, Color::rgb(255, 255, 255));
+            icons::logo(c, l.art, theme.accent_ui());
         }
     }
     if hover == Some(Hit::Art) || pressed == Some(Hit::Art) {

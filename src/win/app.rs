@@ -229,6 +229,7 @@ impl App {
 
     pub fn relayout(&self) {
         self.theme.set(Theme::load());
+        self.apply_cover_accent();
         let tb = taskbar::find().and_then(taskbar::query);
         if let Some(t) = &tb {
             TB_HWND.store(t.hwnd.0 as isize, Ordering::Relaxed);
@@ -272,6 +273,7 @@ impl App {
 
     fn on_state(&self) {
         STATE_PENDING.store(false, Ordering::Release);
+        self.apply_cover_accent();
         self.bar.redraw(self);
         self.flyout.invalidate();
         self.flyout.refresh_timer(self);
@@ -283,6 +285,20 @@ impl App {
             if !matches!(st, Status::Playing) && !self.flyout.visible.get() {
                 self.schedule_trim();
             }
+        }
+    }
+
+    fn apply_cover_accent(&self) {
+        let mut theme = self.theme.get();
+        let accent = self
+            .player
+            .snapshot()
+            .art_accent
+            .unwrap_or_else(|| Theme::load().accent);
+        if theme.accent != accent {
+            theme.accent = accent;
+            self.theme.set(theme);
+            self.dashboard.invalidate();
         }
     }
 

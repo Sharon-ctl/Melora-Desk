@@ -49,7 +49,10 @@ impl Theme {
                 Color::rgb(0xFA, 0x2D, 0x6C)
             }
         };
-        Theme { dark: !light, accent }
+        Theme {
+            dark: !light,
+            accent,
+        }
     }
 
     /// Transport icons on the taskbar.
@@ -125,10 +128,8 @@ impl Theme {
         }
     }
 
-    /// Accent tuned so it stays readable on the flyout background.
     pub fn accent_ui(&self) -> Color {
-        let base = if self.dark { Color::rgb(255, 255, 255) } else { Color::rgb(0, 0, 0) };
-        self.accent.mix(base, 0.12)
+        self.accent
     }
 }
 

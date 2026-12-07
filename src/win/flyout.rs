@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
@@ -25,6 +26,8 @@ use crate::timeutil::format_clock;
 const CLASS: PCWSTR = w!("MeloraFlyout");
 const TIMER_TICK: usize = 1;
 const TIMER_SUGGEST: usize = 2;
+const TIMER_OPEN: usize = 3;
+const TIMER_OVERLAY: usize = 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 struct Fonts {
@@ -47,6 +50,18 @@ struct FlyState {
     volume_drag: bool,
     repeat_hover: bool,
     repeat_pressed: bool,
+    shuffle_hover: bool,
+    shuffle_pressed: bool,
+    opening: Option<Opening>,
+    overlay_key: u64,
+    overlay_started: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct Opening {
+    from: (i32, i32),
+    to: (i32, i32),
+    started: Instant,
 }
 
 pub struct Flyout {
@@ -64,6 +79,13 @@ struct Text {
     font: u8, // 0 title, 1 body, 2 small
     col: Color,
     align: DRAW_TEXT_FORMAT,
+}
+
+fn rows_empty_for_suggestions(view: &View, matches_query: bool) -> bool {
+    matches_query
+        && view.suggestions.is_empty()
+        && view.suggestion_error.is_some()
+        && !view.suggestions_loading
 }
 
 fn font(face: &str, px: i32, weight: i32) -> HFONT {
@@ -110,6 +132,11 @@ impl Flyout {
                 volume_drag: false,
                 repeat_hover: false,
                 repeat_pressed: false,
+                shuffle_hover: false,
+                shuffle_pressed: false,
+                opening: None,
+                overlay_key: 0,
+                overlay_started: None,
             }),
         }
     }
@@ -241,6 +268,7 @@ impl Flyout {
 
     pub fn show(&self, app: &App) {
         let Some(tb) = app.tb.get() else { return };
+        let already_visible = self.visible.get();
         let theme = app.theme.get();
         self.prepare(tb.dpi, &theme);
         let l = self.st.borrow().layout;
@@ -253,12 +281,40 @@ impl Flyout {
             scale(8, tb.dpi),
         );
         let hwnd = self.hwnd.get();
+        let (from_x, from_y) = if already_visible {
+            (x, y)
+        } else {
+            match tb.edge {
+                crate::layout::Edge::Bottom => (x, y + scale(9, tb.dpi)),
+                crate::layout::Edge::Top => (x, y - scale(9, tb.dpi)),
+                crate::layout::Edge::Left => (x - scale(9, tb.dpi), y),
+                crate::layout::Edge::Right => (x + scale(9, tb.dpi), y),
+            }
+        };
         unsafe {
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, l.w, l.h, SWP_SHOWWINDOW);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                from_x,
+                from_y,
+                l.w,
+                l.h,
+                SWP_SHOWWINDOW,
+            );
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(self.edit.get()));
         }
         self.visible.set(true);
+        if !already_visible {
+            self.st.borrow_mut().opening = Some(Opening {
+                from: (from_x, from_y),
+                to: (x, y),
+                started: Instant::now(),
+            });
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_OPEN, 15, None);
+            }
+        }
         self.refresh_timer(app);
         self.invalidate();
     }
@@ -272,6 +328,8 @@ impl Flyout {
         let hwnd = self.hwnd.get();
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_TICK);
+            let _ = KillTimer(Some(hwnd), TIMER_OPEN);
+            let _ = KillTimer(Some(hwnd), TIMER_OVERLAY);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         {
@@ -279,6 +337,8 @@ impl Flyout {
             s.surf = None; // give the back buffer back
             s.drag = None;
             s.pressed = None;
+            s.opening = None;
+            s.overlay_started = None;
         }
         app.schedule_trim();
     }
@@ -332,22 +392,58 @@ impl Flyout {
             .to_owned()
     }
 
-    fn overlay_active(v: &View) -> bool {
-        v.searching
-            || !v.results.is_empty()
-            || !v.suggestions.is_empty()
-            || v.search_error.is_some()
+    fn overlay_active(&self, v: &View) -> bool {
+        let query = self.search_text();
+        let results_match = query.eq_ignore_ascii_case(&v.search_query);
+        let suggestions_match = query.eq_ignore_ascii_case(&v.suggestion_query);
+        (v.searching && results_match)
+            || (results_match && (!v.results.is_empty() || v.search_error.is_some()))
+            || (v.suggestions_loading && suggestions_match)
+            || (suggestions_match && (!v.suggestions.is_empty() || v.suggestion_error.is_some()))
     }
 
     pub fn overlay(&self, app: &App) -> bool {
-        Self::overlay_active(&app.player.snapshot())
+        self.overlay_active(&app.player.snapshot())
     }
 
     fn paint(&self, app: &App, hdc: HDC) {
         let theme = app.theme.get();
         let view = app.player.snapshot();
+        let query = self.search_text();
+        let suggestions_match = query.eq_ignore_ascii_case(&view.suggestion_query);
+        let results_match = query.eq_ignore_ascii_case(&view.search_query);
         let pos = app.player.position();
+        let mut overlay_hasher = std::collections::hash_map::DefaultHasher::new();
+        view.searching.hash(&mut overlay_hasher);
+        view.suggestions_loading.hash(&mut overlay_hasher);
+        view.search_query.hash(&mut overlay_hasher);
+        view.suggestion_query.hash(&mut overlay_hasher);
+        for track in &view.results {
+            track.id.hash(&mut overlay_hasher);
+        }
+        for suggestion in &view.suggestions {
+            suggestion.hash(&mut overlay_hasher);
+        }
+        if let Some(error) = &view.search_error {
+            error.hash(&mut overlay_hasher);
+        }
+        if let Some(error) = &view.suggestion_error {
+            error.hash(&mut overlay_hasher);
+        }
+        let overlay_key = overlay_hasher.finish();
         let mut s = self.st.borrow_mut();
+        if s.overlay_key != overlay_key {
+            s.overlay_key = overlay_key;
+            s.overlay_started = Some(Instant::now());
+            if self.visible.get() {
+                unsafe {
+                    SetTimer(Some(self.hwnd.get()), TIMER_OVERLAY, 15, None);
+                }
+            }
+        }
+        let overlay_progress = s.overlay_started.map_or(1.0, |start| {
+            ((start.elapsed().as_millis() as f32 / 150.0).clamp(0.0, 1.0)).powf(0.72)
+        });
         let l = s.layout;
         if s.surf.as_ref().map_or(true, |x| x.w != l.w || x.h != l.h) {
             s.surf = Surface::new(l.w, l.h);
@@ -359,6 +455,8 @@ impl Flyout {
         let pressed = s.pressed;
         let repeat_hover = s.repeat_hover;
         let repeat_pressed = s.repeat_pressed;
+        let shuffle_hover = s.shuffle_hover;
+        let shuffle_pressed = s.shuffle_pressed;
         let fonts = match &s.fonts {
             Some(f) => (f.title, f.body, f.small),
             None => return,
@@ -377,12 +475,14 @@ impl Flyout {
             c.fill_rect(Rect::new(l.w - 1, 0, 1, l.h), b);
 
             let dur = view.duration;
-            let shown = Self::overlay_active(&view);
+            let shown = self.overlay_active(&view);
             let radius = sc(12) as f32;
 
             if shown {
                 c.fill_round_rect(l.art, radius, theme.field());
-                if view.searching {
+                if (view.searching && results_match)
+                    || (view.suggestions_loading && suggestions_match)
+                {
                     texts.push(Text {
                         s: "Searching…".into(),
                         r: l.art,
@@ -390,18 +490,41 @@ impl Flyout {
                         col: theme.sub(),
                         align: DT_CENTER | DT_VCENTER,
                     });
-                } else if let Some(e) = &view.search_error {
+                } else if results_match {
+                    if let Some(e) = &view.search_error {
+                        texts.push(Text {
+                            s: e.clone(),
+                            r: l.art.inflate(-sc(12), -sc(12)),
+                            font: 1,
+                            col: theme.sub(),
+                            align: DT_CENTER | DT_VCENTER,
+                        });
+                    }
+                }
+                if rows_empty_for_suggestions(&view, suggestions_match) {
                     texts.push(Text {
-                        s: e.clone(),
+                        s: "Suggestions unavailable · press Enter to search".into(),
                         r: l.art.inflate(-sc(12), -sc(12)),
-                        font: 1,
+                        font: 2,
                         col: theme.sub(),
                         align: DT_CENTER | DT_VCENTER,
                     });
                 }
-                let rows = view.results.len().min(l.max_rows());
-                for (i, t) in view.results.iter().take(l.max_rows()).enumerate() {
-                    let row = l.result_row(i);
+                let results = if results_match {
+                    &view.results[..]
+                } else {
+                    &[]
+                };
+                let suggestions = if suggestions_match {
+                    &view.suggestions[..]
+                } else {
+                    &[]
+                };
+                let rows = results.len().min(l.max_rows());
+                for (i, t) in results.iter().take(l.max_rows()).enumerate() {
+                    let row = l
+                        .result_row(i)
+                        .offset(0, ((1.0 - overlay_progress) * sc(5) as f32) as i32);
                     if hover_row == Some(i) {
                         c.fill_round_rect(
                             row.inflate(-sc(4), -sc(2)),
@@ -426,20 +549,26 @@ impl Flyout {
                         s: t.title.clone(),
                         r: Rect::new(tx, row.y + sc(5), tw, sc(21)),
                         font: 1,
-                        col: theme.fg(),
+                        col: theme.sub().mix(theme.fg(), overlay_progress),
                         align: DT_LEFT | DT_VCENTER,
                     });
                     texts.push(Text {
                         s: t.artist.clone(),
                         r: Rect::new(tx, row.y + sc(26), tw, sc(18)),
                         font: 2,
-                        col: theme.sub(),
+                        col: theme.sub().mix(theme.fg(), overlay_progress * 0.75),
                         align: DT_LEFT | DT_VCENTER,
                     });
                 }
-                if rows == 0 && !view.searching && view.search_error.is_none() {
-                    for (i, suggestion) in view.suggestions.iter().take(l.max_rows()).enumerate() {
-                        let row = l.result_row(i);
+                if rows == 0
+                    && !(view.searching && results_match)
+                    && !(view.suggestions_loading && suggestions_match)
+                    && view.search_error.is_none()
+                {
+                    for (i, suggestion) in suggestions.iter().take(l.max_rows()).enumerate() {
+                        let row = l
+                            .result_row(i)
+                            .offset(0, ((1.0 - overlay_progress) * sc(5) as f32) as i32);
                         if hover_row == Some(i) {
                             c.fill_round_rect(
                                 row.inflate(-sc(4), -sc(2)),
@@ -451,7 +580,7 @@ impl Flyout {
                             s: suggestion.clone(),
                             r: row.inflate(-sc(12), 0),
                             font: 1,
-                            col: theme.fg(),
+                            col: theme.sub().mix(theme.fg(), overlay_progress),
                             align: DT_LEFT | DT_VCENTER,
                         });
                     }
@@ -461,7 +590,7 @@ impl Flyout {
                     Some(img) => c.draw_image(img, l.art, radius),
                     None => {
                         c.fill_round_rect(l.art, radius, theme.field());
-                        icons::note(&mut c, l.art, theme.sub().with_alpha(150));
+                        icons::logo(&mut c, l.art.inflate(-sc(78), -sc(78)), theme.accent_ui());
                     }
                 }
             }
@@ -573,6 +702,35 @@ impl Flyout {
             }
             icons::prev(&mut c, l.prev, ink);
             icons::next(&mut c, l.next, ink);
+            for (r, active, hover, pressed) in [
+                (l.shuffle, view.shuffle, shuffle_hover, shuffle_pressed),
+                (l.repeat, view.repeat, repeat_hover, repeat_pressed),
+            ] {
+                if active || hover || pressed {
+                    c.fill_circle(
+                        r.x as f32 + r.w as f32 / 2.0,
+                        r.y as f32 + r.h as f32 / 2.0,
+                        r.w as f32 / 2.0,
+                        if pressed {
+                            theme.pressed()
+                        } else if active {
+                            theme.accent_ui().with_alpha(48)
+                        } else {
+                            theme.hover()
+                        },
+                    );
+                }
+            }
+            icons::shuffle(
+                &mut c,
+                l.shuffle,
+                if view.shuffle { theme.accent_ui() } else { ink },
+            );
+            icons::repeat(
+                &mut c,
+                l.repeat,
+                if view.repeat { theme.accent_ui() } else { ink },
+            );
             let r = l.play;
             let play_color = if pressed == Some(Hit::Play) {
                 theme.accent_ui().mix(theme.fg(), 0.18)
@@ -599,59 +757,30 @@ impl Flyout {
 
             // A compact volume slider and repeat toggle keep secondary controls out of the main transport row.
             let volume = app.player.engine.shared.volume();
+            icons::speaker(
+                &mut c,
+                Rect::new(l.volume.x - sc(21), l.volume.y, sc(16), sc(16)),
+                theme.sub(),
+            );
             c.fill_round_rect(
-                Rect::new(l.volume.x, l.volume.y + sc(8), l.volume.w, sc(4)),
+                Rect::new(l.volume.x, l.volume.y + sc(6), l.volume.w, sc(3)),
                 sc(2) as f32,
                 theme.track(),
             );
             let fill = (l.volume.w as f32 * volume) as i32;
             if fill > 0 {
                 c.fill_round_rect(
-                    Rect::new(l.volume.x, l.volume.y + sc(8), fill, sc(4)),
+                    Rect::new(l.volume.x, l.volume.y + sc(6), fill, sc(3)),
                     sc(2) as f32,
                     theme.accent_ui(),
                 );
             }
             c.fill_circle(
                 (l.volume.x + fill) as f32,
-                (l.volume.y + sc(10)) as f32,
-                sc(7) as f32,
+                (l.volume.y + sc(7)) as f32,
+                sc(5) as f32,
                 theme.fg(),
             );
-            let repeat_color = if view.repeat {
-                theme.accent_ui().with_alpha(60)
-            } else {
-                theme.field()
-            };
-            c.fill_round_rect(
-                l.repeat,
-                sc(12) as f32,
-                if repeat_pressed {
-                    theme.pressed()
-                } else if repeat_hover {
-                    theme.hover()
-                } else {
-                    repeat_color
-                },
-            );
-            texts.push(Text {
-                s: "Loop".into(),
-                r: l.repeat,
-                font: 2,
-                col: if view.repeat {
-                    theme.accent_ui()
-                } else {
-                    theme.sub()
-                },
-                align: DT_CENTER | DT_VCENTER,
-            });
-            texts.push(Text {
-                s: "VOL".into(),
-                r: Rect::new(l.volume.x, l.volume.y - sc(14), sc(40), sc(14)),
-                font: 2,
-                col: theme.sub(),
-                align: DT_LEFT | DT_VCENTER,
-            });
         }
 
         unsafe {
@@ -689,8 +818,15 @@ impl Flyout {
     fn row_at(&self, app: &App, x: i32, y: i32) -> Option<usize> {
         let v = app.player.snapshot();
         let l = self.st.borrow().layout;
-        (0..v.results.len().max(v.suggestions.len()).min(l.max_rows()))
-            .find(|&i| l.result_row(i).contains(x, y))
+        let query = self.search_text();
+        let count = if query.eq_ignore_ascii_case(&v.search_query) {
+            v.results.len()
+        } else if query.eq_ignore_ascii_case(&v.suggestion_query) {
+            v.suggestions.len()
+        } else {
+            0
+        };
+        (0..count.min(l.max_rows())).find(|&i| l.result_row(i).contains(x, y))
     }
 }
 
@@ -728,6 +864,34 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             } else if wparam.0 == TIMER_SUGGEST {
                 let _ = KillTimer(Some(hwnd), TIMER_SUGGEST);
                 app.player.send(Cmd::Suggest(fly.search_text()));
+            } else if wparam.0 == TIMER_OPEN {
+                let opening = fly.st.borrow().opening.clone();
+                if let Some(a) = opening {
+                    let t = (a.started.elapsed().as_millis() as f32 / 150.0).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - t).powi(3);
+                    let x = a.from.0 + ((a.to.0 - a.from.0) as f32 * eased) as i32;
+                    let y = a.from.1 + ((a.to.1 - a.from.1) as f32 * eased) as i32;
+                    let l = fly.st.borrow().layout;
+                    let _ = SetWindowPos(hwnd, None, x, y, l.w, l.h, SWP_NOZORDER | SWP_NOACTIVATE);
+                    if t >= 1.0 {
+                        fly.st.borrow_mut().opening = None;
+                        let _ = KillTimer(Some(hwnd), TIMER_OPEN);
+                    }
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_OPEN);
+                }
+            } else if wparam.0 == TIMER_OVERLAY {
+                let done = fly
+                    .st
+                    .borrow()
+                    .overlay_started
+                    .map_or(true, |t| t.elapsed().as_millis() >= 150);
+                if done {
+                    fly.st.borrow_mut().overlay_started = None;
+                    let _ = KillTimer(Some(hwnd), TIMER_OVERLAY);
+                } else {
+                    fly.invalidate();
+                }
             }
             LRESULT(0)
         }
@@ -736,7 +900,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 && lparam.0 == fly.edit.get().0 as isize
                 && !fly.suppress_edit_change.get() =>
         {
-            let _ = SetTimer(Some(hwnd), TIMER_SUGGEST, 260, None);
+            let _ = SetTimer(Some(hwnd), TIMER_SUGGEST, 180, None);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -773,10 +937,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     let track = !s.tracking;
                     s.tracking = true;
                     let repeat_hover = s.layout.repeat.contains(x, y);
-                    let c = s.hover_row != row || s.hover != hit || s.repeat_hover != repeat_hover;
+                    let shuffle_hover = s.layout.shuffle.contains(x, y);
+                    let c = s.hover_row != row
+                        || s.hover != hit
+                        || s.repeat_hover != repeat_hover
+                        || s.shuffle_hover != shuffle_hover;
                     s.hover_row = row;
                     s.hover = hit;
                     s.repeat_hover = repeat_hover;
+                    s.shuffle_hover = shuffle_hover;
                     (c, track)
                 };
                 if track {
@@ -800,6 +969,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             state.hover = None;
             state.hover_row = None;
             state.repeat_hover = false;
+            state.shuffle_hover = false;
             drop(state);
             fly.invalidate();
             LRESULT(0)
@@ -826,6 +996,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 fly.st.borrow_mut().volume_drag = true;
                 let f = ((x - l.volume.x) as f32 / l.volume.w.max(1) as f32).clamp(0.0, 1.0);
                 app.player.engine.shared.set_volume(f);
+                let _ = SetCapture(hwnd);
+            } else if l.shuffle.contains(x, y) {
+                fly.st.borrow_mut().shuffle_pressed = true;
                 let _ = SetCapture(hwnd);
             } else if l.repeat.contains(x, y) {
                 fly.st.borrow_mut().repeat_pressed = true;
@@ -863,6 +1036,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 if l.repeat.contains(x, y) {
                     app.player
                         .send(Cmd::SetRepeat(!app.player.snapshot().repeat));
+                }
+                fly.invalidate();
+                return LRESULT(0);
+            }
+            let shuffle_pressed =
+                std::mem::replace(&mut fly.st.borrow_mut().shuffle_pressed, false);
+            if shuffle_pressed {
+                let (x, y) = (lo_i16(lparam.0), hi_i16(lparam.0));
+                let _ = ReleaseCapture();
+                let l = fly.st.borrow().layout;
+                if l.shuffle.contains(x, y) {
+                    app.player
+                        .send(Cmd::SetShuffle(!app.player.snapshot().shuffle));
                 }
                 fly.invalidate();
                 return LRESULT(0);

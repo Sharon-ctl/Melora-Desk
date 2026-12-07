@@ -23,6 +23,8 @@ use crate::layout::{bar_layout, place_bar, scale, BarLayout, Edge, Hit, Rect};
 use crate::player::{Status, View};
 
 const CLASS: PCWSTR = w!("MeloraBar");
+// WM_MOUSELEAVE is not exposed by windows 0.61's generated constants.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 struct BarState {
     layout: BarLayout,

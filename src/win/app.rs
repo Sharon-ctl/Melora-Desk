@@ -249,7 +249,7 @@ unsafe extern "system" fn ctrl_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             app.on_state();
             LRESULT(0)
         }
-        WM_APP_RELAYOUT | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED | 0x031A => {
+        WM_APP_RELAYOUT | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED => {
             app.schedule_relayout();
             LRESULT(0)
         }

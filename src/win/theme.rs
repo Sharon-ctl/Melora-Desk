@@ -2,8 +2,8 @@
 
 use std::ffi::c_void;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS};
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows::Win32::System::Registry::*;
 

@@ -67,7 +67,7 @@ pub fn visitor_data(v: &Value) -> Option<String> {
 pub fn parse_suggestions(v: &Value) -> Vec<String> {
     let mut renderers = Vec::new();
     find_all(v, "searchSuggestionRenderer", &mut renderers);
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for r in renderers {
         let text = r
             .pointer("/suggestion/runs")

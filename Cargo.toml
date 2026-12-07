@@ -1,0 +1,60 @@
+[package]
+name = "melora-desk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Melora - a tiny, native taskbar music player for Windows"
+license = "MIT"
+repository = "https://github.com/Sharon-ctl/Melora-Desk"
+readme = "README.md"
+
+[[bin]]
+name = "Melora"
+path = "src/main.rs"
+
+[features]
+# Enables a plain-HTTP transport used by the nightly extraction canary
+# and by local tests on non-Windows machines. Never part of the shipped exe.
+canary = ["dep:ureq"]
+
+[dependencies]
+serde_json = "1"
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4"] }
+jpeg-decoder = { version = "0.3", default-features = false }
+ureq = { version = "2", optional = true }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false
+
+[profile.dev]
+opt-level = 1

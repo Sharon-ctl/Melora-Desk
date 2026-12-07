@@ -1,0 +1,627 @@
+//! The player: owns the queue, talks to YouTube Music, drives the engine.
+//!
+//! One worker thread processes commands in order, so the UI thread never
+//! blocks on the network. The UI reads a [`View`] snapshot and is told to
+//! repaint through the `notify` callback.
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use crate::art;
+use crate::audio::engine::{Engine, EngineEvent};
+use crate::audio::ranged::{RangeFetch, RangedSource};
+use crate::canvas::Image;
+use crate::ytm::parse::{art_url_sized, video_thumb_url};
+use crate::ytm::{Stream, Track, Transport, YtmClient, YtmError};
+
+/// Largest artwork edge we keep in memory (the flyout shows it at ~270 dp).
+pub const ART_PX: usize = 384;
+const MAX_RESULTS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+    Error(String),
+}
+
+/// What the UI needs to draw.
+#[derive(Clone, Default)]
+pub struct View {
+    pub status: Option<Status>,
+    pub track: Option<Track>,
+    /// Seconds; 0 when unknown.
+    pub duration: f64,
+    pub results: Vec<Track>,
+    pub searching: bool,
+    pub search_error: Option<String>,
+    pub art: Option<Arc<Image>>,
+}
+
+impl View {
+    pub fn status(&self) -> Status {
+        self.status.clone().unwrap_or(Status::Idle)
+    }
+}
+
+pub enum Cmd {
+    Search(String),
+    PlayTrack(Track),
+    PlayResult(usize),
+    ClearResults,
+    Toggle,
+    Next,
+    Prev,
+    Seek(f64),
+    Ended,
+    Failed(String),
+    Quit,
+}
+
+pub struct Player {
+    tx: Sender<Cmd>,
+    pub view: Arc<Mutex<View>>,
+    pub engine: Arc<Engine>,
+    handle: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+type Notify = Arc<dyn Fn() + Send + Sync>;
+
+impl Player {
+    pub fn spawn(net: Arc<dyn Transport>, notify: Notify) -> Player {
+        let (tx, rx) = mpsc::channel();
+        let view = Arc::new(Mutex::new(View::default()));
+
+        let ev_tx = tx.clone();
+        let engine = Arc::new(Engine::new(Box::new(move |ev| {
+            let _ = ev_tx.send(match ev {
+                EngineEvent::Ended => Cmd::Ended,
+                EngineEvent::Failed(e) => Cmd::Failed(e),
+            });
+        })));
+
+        let mut worker = Worker {
+            client: Arc::new(YtmClient::new(net)),
+            engine: engine.clone(),
+            view: view.clone(),
+            notify,
+            queue: Vec::new(),
+            idx: 0,
+            retried: false,
+            art_gen: Arc::new(Mutex::new(0)),
+        };
+        let handle = thread::Builder::new()
+            .name("melora-player".into())
+            .stack_size(512 * 1024)
+            .spawn(move || worker.run(rx))
+            .expect("spawn player thread");
+
+        Player {
+            tx,
+            view,
+            engine,
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    pub fn send(&self, c: Cmd) {
+        let _ = self.tx.send(c);
+    }
+
+    pub fn snapshot(&self) -> View {
+        self.view.lock().unwrap().clone()
+    }
+
+    pub fn position(&self) -> f64 {
+        self.engine.position()
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(Cmd::Quit);
+        if let Some(h) = self.handle.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct Worker {
+    client: Arc<YtmClient<Arc<dyn Transport>>>,
+    engine: Arc<Engine>,
+    view: Arc<Mutex<View>>,
+    notify: Notify,
+    queue: Vec<Track>,
+    idx: usize,
+    /// Whether the current track already got its one mid-stream retry.
+    retried: bool,
+    art_gen: Arc<Mutex<u64>>,
+}
+
+impl Worker {
+    fn update(&self, f: impl FnOnce(&mut View)) {
+        f(&mut self.view.lock().unwrap());
+        (self.notify)();
+    }
+
+    fn status(&self) -> Status {
+        self.view.lock().unwrap().status()
+    }
+
+    fn run(&mut self, rx: Receiver<Cmd>) {
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                Cmd::Quit => break,
+                Cmd::Search(q) => self.search(&q),
+                Cmd::ClearResults => self.update(|v| {
+                    v.results.clear();
+                    v.search_error = None;
+                }),
+                Cmd::PlayTrack(t) => self.start_queue(t),
+                Cmd::PlayResult(i) => {
+                    let t = self.view.lock().unwrap().results.get(i).cloned();
+                    if let Some(t) = t {
+                        self.update(|v| v.results.clear());
+                        self.start_queue(t);
+                    }
+                }
+                Cmd::Toggle => self.toggle(),
+                Cmd::Next => self.next(),
+                Cmd::Prev => self.prev(),
+                Cmd::Seek(s) => {
+                    if matches!(self.status(), Status::Playing | Status::Paused) {
+                        self.engine.seek(s);
+                        (self.notify)();
+                    }
+                }
+                Cmd::Ended => {
+                    if self.status() == Status::Playing {
+                        self.next();
+                    }
+                }
+                Cmd::Failed(e) => self.stream_failed(e),
+            }
+        }
+        self.engine.stop();
+    }
+
+    fn search(&mut self, q: &str) {
+        self.update(|v| {
+            v.searching = true;
+            v.search_error = None;
+        });
+        let r = self.client.search(q);
+        self.update(|v| {
+            v.searching = false;
+            match r {
+                Ok(mut t) => {
+                    t.truncate(MAX_RESULTS);
+                    if t.is_empty() {
+                        v.search_error = Some("No results".into());
+                    }
+                    v.results = t;
+                }
+                Err(e) => {
+                    v.results.clear();
+                    v.search_error = Some(e.to_string());
+                }
+            }
+        });
+    }
+
+    fn start_queue(&mut self, t: Track) {
+        self.queue = vec![t];
+        self.idx = 0;
+        self.play_current(None);
+    }
+
+    fn toggle(&mut self) {
+        match self.status() {
+            Status::Playing => {
+                self.engine.set_playing(false);
+                self.update(|v| v.status = Some(Status::Paused));
+            }
+            Status::Paused => {
+                self.engine.set_playing(true);
+                self.update(|v| v.status = Some(Status::Playing));
+            }
+            Status::Idle | Status::Error(_) => {
+                if !self.queue.is_empty() {
+                    self.play_current(None);
+                }
+            }
+            Status::Loading => {}
+        }
+    }
+
+    fn next(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        if self.idx + 1 >= self.queue.len() {
+            self.extend_queue();
+        }
+        if self.idx + 1 < self.queue.len() {
+            self.idx += 1;
+            self.play_current(None);
+        } else {
+            self.engine.stop();
+            self.update(|v| v.status = Some(Status::Idle));
+        }
+    }
+
+    fn prev(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        if self.engine.position() > 3.0 || self.idx == 0 {
+            if matches!(self.status(), Status::Playing | Status::Paused) {
+                self.engine.seek(0.0);
+                (self.notify)();
+                return;
+            }
+        } else {
+            self.idx -= 1;
+        }
+        self.play_current(None);
+    }
+
+    /// Append YouTube Music's "up next" radio after the current track.
+    fn extend_queue(&mut self) {
+        let Some(cur) = self.queue.get(self.idx).cloned() else { return };
+        if let Ok(more) = self.client.up_next(&cur.id) {
+            for t in more {
+                if !self.queue.iter().any(|q| q.id == t.id) {
+                    self.queue.push(t);
+                }
+            }
+        }
+    }
+
+    fn stream_failed(&mut self, msg: String) {
+        if !matches!(self.status(), Status::Playing | Status::Paused) {
+            return;
+        }
+        // Stream URLs expire; re-resolve once and resume where we were.
+        if !self.retried {
+            self.retried = true;
+            let at = self.engine.position();
+            self.play_current(Some(at));
+        } else {
+            self.engine.stop();
+            self.update(|v| v.status = Some(Status::Error(msg)));
+        }
+    }
+
+    fn play_current(&mut self, resume_at: Option<f64>) {
+        let Some(track) = self.queue.get(self.idx).cloned() else { return };
+        if resume_at.is_none() {
+            self.retried = false;
+        }
+        self.engine.set_playing(false);
+        self.update(|v| {
+            v.status = Some(Status::Loading);
+            v.duration = track.duration.unwrap_or(0) as f64;
+            v.track = Some(track.clone());
+            if resume_at.is_none() {
+                v.art = None;
+            }
+        });
+        if resume_at.is_none() {
+            self.fetch_art(&track);
+        }
+
+        let mut last_err = YtmError::NoStream;
+        for attempt in 0..self.client.profile_count() {
+            match self.open_stream(&track, attempt) {
+                Ok(duration) => {
+                    if let Some(at) = resume_at {
+                        self.engine.seek(at);
+                    }
+                    self.engine.set_playing(true);
+                    self.update(|v| {
+                        v.status = Some(Status::Playing);
+                        if let Some(d) = duration {
+                            v.duration = d;
+                        }
+                    });
+                    // Prepare what comes after, off the critical path.
+                    if self.idx + 1 >= self.queue.len() {
+                        self.extend_queue();
+                    }
+                    return;
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        self.engine.stop();
+        self.update(|v| v.status = Some(Status::Error(last_err.to_string())));
+    }
+
+    fn open_stream(&self, track: &Track, attempt: usize) -> Result<Option<f64>, YtmError> {
+        let s: Stream = self.client.stream(&track.id, attempt)?;
+        let fetch = StreamFetch {
+            net: self.client.transport().clone(),
+            url: s.url.clone(),
+            ua: s.user_agent,
+        };
+        let len = if s.content_length > 0 {
+            s.content_length
+        } else {
+            fetch.probe_len()?
+        };
+        let src = RangedSource::new(fetch, len);
+        let info = self
+            .engine
+            .load(Box::new(src))
+            .map_err(YtmError::Network)?;
+        Ok(info.duration.or(s.duration))
+    }
+
+    fn fetch_art(&self, track: &Track) {
+        let gen = {
+            let mut g = self.art_gen.lock().unwrap();
+            *g += 1;
+            *g
+        };
+        let client = self.client.clone();
+        let view = self.view.clone();
+        let notify = self.notify.clone();
+        let gen_cell = self.art_gen.clone();
+        let t = track.clone();
+        let _ = thread::Builder::new()
+            .name("melora-art".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut candidates: Vec<(String, f32)> = Vec::new();
+                if let Some(u) = &t.art_url {
+                    candidates.push((art_url_sized(u, ART_PX as u32), 1.0));
+                }
+                candidates.push((video_thumb_url(&t.id), 0.75));
+                for (url, crop) in candidates {
+                    if *gen_cell.lock().unwrap() != gen {
+                        return; // a newer track took over
+                    }
+                    let Ok(bytes) = client.fetch_bytes(&url) else { continue };
+                    let Ok(img) = art::decode_square(&bytes, ART_PX, crop) else { continue };
+                    if *gen_cell.lock().unwrap() != gen {
+                        return;
+                    }
+                    view.lock().unwrap().art = Some(Arc::new(img));
+                    notify();
+                    return;
+                }
+            });
+    }
+}
+
+/// Reads a googlevideo URL in bounded ranges.
+#[derive(Clone)]
+struct StreamFetch {
+    net: Arc<dyn Transport>,
+    url: String,
+    ua: &'static str,
+}
+
+impl StreamFetch {
+    fn headers(&self) -> Vec<(&'static str, String)> {
+        vec![("User-Agent", self.ua.to_owned())]
+    }
+
+    fn probe_len(&self) -> Result<u64, YtmError> {
+        let r = self.net.get(&self.url, &self.headers(), Some((0, 1)))?;
+        if !(200..300).contains(&r.status) {
+            return Err(YtmError::Http(r.status));
+        }
+        r.total_len.ok_or_else(|| YtmError::Parse("no stream length".into()))
+    }
+}
+
+impl RangeFetch for StreamFetch {
+    fn fetch(&self, start: u64, end: u64) -> Result<Vec<u8>, YtmError> {
+        let mut last = YtmError::NoStream;
+        for _ in 0..3 {
+            match self.net.get(&self.url, &self.headers(), Some((start, end))) {
+                Ok(r) if (200..300).contains(&r.status) => {
+                    let want = (end - start + 1) as usize;
+                    let mut body = r.body;
+                    if r.status == 200 && start > 0 {
+                        return Err(YtmError::Parse("server ignored the byte range".into()));
+                    }
+                    body.truncate(want);
+                    return Ok(body);
+                }
+                // Expired/blocked URL: retrying the same URL won't help.
+                Ok(r) if r.status == 403 || r.status == 404 || r.status == 410 => {
+                    return Err(YtmError::Http(r.status))
+                }
+                Ok(r) => last = YtmError::Http(r.status),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ytm::Response;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A fake YouTube: JSON endpoints, an audio file and artwork.
+    struct FakeNet {
+        audio: Vec<u8>,
+        jpeg: Vec<u8>,
+        /// First player attempt (VISIONOS) is refused when set.
+        block_first_client: AtomicBool,
+        player_calls: AtomicUsize,
+    }
+
+    fn ok(body: Vec<u8>) -> Result<Response, YtmError> {
+        Ok(Response { status: 200, body, total_len: None })
+    }
+
+    fn track_json(id: &str, title: &str) -> String {
+        format!(
+            r#"{{"musicResponsiveListItemRenderer":{{"playlistItemData":{{"videoId":"{id}"}},
+            "flexColumns":[{{"musicResponsiveListItemFlexColumnRenderer":{{"text":{{"runs":[{{"text":"{title}"}}]}}}}}},
+            {{"musicResponsiveListItemFlexColumnRenderer":{{"text":{{"runs":[{{"text":"Artist"}},{{"text":" • "}},{{"text":"0:03"}}]}}}}}}],
+            "thumbnail":{{"musicThumbnailRenderer":{{"thumbnail":{{"thumbnails":[{{"url":"https://lh3.googleusercontent.com/a=w60-h60"}}]}}}}}}}}}}"#
+        )
+    }
+
+    impl Transport for FakeNet {
+        fn post_json(&self, url: &str, _h: &[(&str, String)], body: &[u8]) -> Result<Response, YtmError> {
+            let body = String::from_utf8_lossy(body);
+            if url.contains("/search") {
+                let q = format!(r#"{{"responseContext":{{"visitorData":"V"}},"c":[{},{}]}}"#,
+                    track_json("AAAAAAAAAAA", "One"), track_json("BBBBBBBBBBB", "Two"));
+                ok(q.into_bytes())
+            } else if url.contains("/next") {
+                let item = |id: &str, t: &str| format!(
+                    r#"{{"playlistPanelVideoRenderer":{{"videoId":"{id}","title":{{"runs":[{{"text":"{t}"}}]}},"shortBylineText":{{"runs":[{{"text":"Artist"}}]}}}}}}"#);
+                let q = format!(r#"{{"responseContext":{{"visitorData":"V"}},"c":[{},{}]}}"#,
+                    item("AAAAAAAAAAA", "One"), item("CCCCCCCCCCC", "Three"));
+                ok(q.into_bytes())
+            } else if url.contains("get_search_suggestions") {
+                ok(br#"{"responseContext":{"visitorData":"V"}}"#.to_vec())
+            } else if url.contains("/player") {
+                self.player_calls.fetch_add(1, Ordering::SeqCst);
+                let vision = body.contains("VISIONOS");
+                if vision && self.block_first_client.load(Ordering::SeqCst) {
+                    return ok(br#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"nope"}}"#.to_vec());
+                }
+                let p = format!(
+                    r#"{{"playabilityStatus":{{"status":"OK"}},"videoDetails":{{"lengthSeconds":"3"}},"streamingData":{{"adaptiveFormats":[
+                    {{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":130000,"url":"mock://audio","contentLength":"{}"}}]}}}}"#,
+                    self.audio.len());
+                ok(p.into_bytes())
+            } else {
+                Err(YtmError::Network(format!("unexpected POST {url}")))
+            }
+        }
+
+        fn get(&self, url: &str, _h: &[(&str, String)], range: Option<(u64, u64)>) -> Result<Response, YtmError> {
+            if url == "mock://audio" {
+                let (s, e) = range.unwrap();
+                let e = (e as usize + 1).min(self.audio.len());
+                return Ok(Response { status: 206, body: self.audio[s as usize..e].to_vec(), total_len: Some(self.audio.len() as u64) });
+            }
+            if url.contains("googleusercontent") || url.contains("ytimg") {
+                return ok(self.jpeg.clone());
+            }
+            Err(YtmError::Network(format!("unexpected GET {url}")))
+        }
+    }
+
+    fn fake(block_first: bool) -> Arc<FakeNet> {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        Arc::new(FakeNet {
+            audio: std::fs::read(format!("{dir}/tests/fixtures/tone.m4a")).unwrap(),
+            jpeg: std::fs::read(format!("{dir}/tests/fixtures/art.jpg")).unwrap(),
+            block_first_client: AtomicBool::new(block_first),
+            player_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn wait_for(p: &Player, what: &str, f: impl Fn(&View) -> bool) {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(10) {
+            if f(&p.snapshot()) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}: status {:?}", p.snapshot().status());
+    }
+
+    /// Plays whatever is in the ring until the track ends, like a sound card.
+    fn drain(p: &Player) {
+        let mut buf = vec![0f32; 4096];
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(10) {
+            let r = p.engine.shared.pop(&mut buf);
+            if r.ended {
+                return;
+            }
+            if r.frames == 0 {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        panic!("track never ended");
+    }
+
+    #[test]
+    fn search_play_art_and_autoplay_next() {
+        let net = fake(false);
+        let notifies = Arc::new(AtomicUsize::new(0));
+        let n2 = notifies.clone();
+        let p = Player::spawn(net, Arc::new(move || { n2.fetch_add(1, Ordering::SeqCst); }));
+
+        p.send(Cmd::Search("one".into()));
+        wait_for(&p, "results", |v| v.results.len() == 2);
+        assert_eq!(p.snapshot().results[0].title, "One");
+
+        p.send(Cmd::PlayResult(0));
+        wait_for(&p, "playing", |v| v.status() == Status::Playing);
+        let v = p.snapshot();
+        assert_eq!(v.track.as_ref().unwrap().id, "AAAAAAAAAAA");
+        assert!(v.results.is_empty(), "results close once a song is picked");
+        wait_for(&p, "artwork", |v| v.art.is_some());
+        assert_eq!(p.snapshot().art.unwrap().w, ART_PX);
+
+        // Track ends -> the radio queue's next song starts by itself.
+        drain(&p);
+        wait_for(&p, "next track", |v| {
+            v.track.as_ref().map(|t| t.id.as_str()) == Some("CCCCCCCCCCC") && v.status() == Status::Playing
+        });
+        assert!(notifies.load(Ordering::SeqCst) > 4);
+
+        // Pause / resume.
+        p.send(Cmd::Toggle);
+        wait_for(&p, "paused", |v| v.status() == Status::Paused);
+        assert!(!p.engine.shared.is_playing());
+        p.send(Cmd::Toggle);
+        wait_for(&p, "resumed", |v| v.status() == Status::Playing);
+
+        // Previous at the start of a track goes back to the earlier song.
+        p.send(Cmd::Prev);
+        wait_for(&p, "previous", |v| {
+            v.track.as_ref().map(|t| t.id.as_str()) == Some("AAAAAAAAAAA") && v.status() == Status::Playing
+        });
+        p.shutdown();
+    }
+
+    #[test]
+    fn falls_back_to_second_client_when_first_is_refused() {
+        let net = fake(true);
+        let p = Player::spawn(net.clone(), Arc::new(|| {}));
+        p.send(Cmd::PlayTrack(Track { id: "AAAAAAAAAAA".into(), title: "One".into(), ..Default::default() }));
+        wait_for(&p, "playing", |v| v.status() == Status::Playing);
+        assert!(net.player_calls.load(Ordering::SeqCst) >= 2);
+        p.shutdown();
+    }
+
+    #[test]
+    fn unplayable_everywhere_ends_in_error_state() {
+        struct Dead;
+        impl Transport for Dead {
+            fn post_json(&self, _: &str, _: &[(&str, String)], _: &[u8]) -> Result<Response, YtmError> {
+                Ok(Response { status: 200, body: br#"{"playabilityStatus":{"status":"UNPLAYABLE","reason":"Video unavailable"}}"#.to_vec(), total_len: None })
+            }
+            fn get(&self, _: &str, _: &[(&str, String)], _: Option<(u64, u64)>) -> Result<Response, YtmError> {
+                Err(YtmError::Network("offline".into()))
+            }
+        }
+        let p = Player::spawn(Arc::new(Dead), Arc::new(|| {}));
+        p.send(Cmd::PlayTrack(Track { id: "x".into(), ..Default::default() }));
+        wait_for(&p, "error", |v| matches!(v.status(), Status::Error(_)));
+        if let Status::Error(m) = p.snapshot().status() {
+            assert!(m.contains("unavailable"), "{m}");
+        }
+        p.shutdown();
+    }
+}

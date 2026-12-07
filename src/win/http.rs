@@ -56,7 +56,7 @@ impl WinHttp {
                 return Err("WinHttpOpen failed".into());
             }
             let _ = WinHttpSetTimeouts(s, 10_000, 10_000, 20_000, 30_000);
-            let mut decomp: u32 = WINHTTP_DECOMPRESSION_FLAG_ALL;
+            let mut decomp: u32 = 3;
             let _ = WinHttpSetOption(
                 Some(s),
                 WINHTTP_OPTION_DECOMPRESSION,

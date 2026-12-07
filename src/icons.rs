@@ -8,6 +8,24 @@ fn pt(r: Rect, fx: f32, fy: f32) -> (f32, f32) {
     (r.x as f32 + r.w as f32 * fx, r.y as f32 + r.h as f32 * fy)
 }
 
+fn stroke(c: &mut Canvas, a: (f32, f32), b: (f32, f32), width: f32, col: Color) {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = (dx * dx + dy * dy).sqrt().max(0.01);
+    let (nx, ny) = (-dy / len * width * 0.5, dx / len * width * 0.5);
+    c.fill_polygon(
+        &[
+            (a.0 + nx, a.1 + ny),
+            (b.0 + nx, b.1 + ny),
+            (b.0 - nx, b.1 - ny),
+            (a.0 - nx, a.1 - ny),
+        ],
+        col,
+    );
+    c.fill_circle(a.0, a.1, width * 0.5, col);
+    c.fill_circle(b.0, b.1, width * 0.5, col);
+}
+
 pub fn play(c: &mut Canvas, r: Rect, col: Color) {
     c.fill_polygon(
         &[pt(r, 0.32, 0.22), pt(r, 0.32, 0.78), pt(r, 0.78, 0.50)],
@@ -59,67 +77,40 @@ pub fn prev(c: &mut Canvas, r: Rect, col: Color) {
 pub fn shuffle(c: &mut Canvas, r: Rect, col: Color) {
     let (w, h) = (r.w as f32, r.h as f32);
     let (x, y) = (r.x as f32, r.y as f32);
-    let t = (w.min(h) * 0.09).max(1.2);
-    let line = |c: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32| {
-        let len = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt().max(0.01);
-        let (nx, ny) = (-(y1 - y0) / len * t / 2.0, (x1 - x0) / len * t / 2.0);
-        c.fill_polygon(
-            &[
-                (x0 + nx, y0 + ny),
-                (x1 + nx, y1 + ny),
-                (x1 - nx, y1 - ny),
-                (x0 - nx, y0 - ny),
-            ],
-            col,
-        );
-    };
-    line(c, x + w * 0.20, y + h * 0.28, x + w * 0.79, y + h * 0.72);
-    line(c, x + w * 0.20, y + h * 0.72, x + w * 0.77, y + h * 0.28);
-    c.fill_polygon(
-        &[
-            (x + w * 0.69, y + h * 0.15),
-            (x + w * 0.83, y + h * 0.28),
-            (x + w * 0.68, y + h * 0.38),
-        ],
-        col,
-    );
-    c.fill_polygon(
-        &[
-            (x + w * 0.69, y + h * 0.62),
-            (x + w * 0.83, y + h * 0.72),
-            (x + w * 0.68, y + h * 0.85),
-        ],
-        col,
-    );
+    let t = (w.min(h) * 0.095).max(1.35);
+    let p = |fx, fy| (x + w * fx, y + h * fy);
+    // Two distinct crossing routes with matching forward arrowheads.
+    for (a, b) in [
+        (p(0.17, 0.27), p(0.32, 0.27)),
+        (p(0.32, 0.27), p(0.68, 0.73)),
+        (p(0.68, 0.73), p(0.82, 0.73)),
+        (p(0.17, 0.73), p(0.32, 0.73)),
+        (p(0.32, 0.73), p(0.68, 0.27)),
+        (p(0.68, 0.27), p(0.82, 0.27)),
+    ] {
+        stroke(c, a, b, t, col);
+    }
+    c.fill_polygon(&[p(0.68, 0.14), p(0.86, 0.27), p(0.68, 0.40)], col);
+    c.fill_polygon(&[p(0.68, 0.60), p(0.86, 0.73), p(0.68, 0.86)], col);
 }
 
 pub fn repeat(c: &mut Canvas, r: Rect, col: Color) {
     let (w, h) = (r.w as f32, r.h as f32);
     let (x, y) = (r.x as f32, r.y as f32);
-    let t = (w.min(h) * 0.09).max(1.2);
-    c.fill_round_rect_f(x + w * 0.22, y + h * 0.26, w * 0.48, t, t / 2.0, col);
-    c.fill_round_rect_f(x + w * 0.70, y + h * 0.27, t, h * 0.45, t / 2.0, col);
-    c.fill_round_rect_f(x + w * 0.28, y + h * 0.68, w * 0.48, t, t / 2.0, col);
-    c.fill_round_rect_f(x + w * 0.22, y + h * 0.28, t, h * 0.42, t / 2.0, col);
-    c.fill_polygon(
-        &[
-            (x + w * 0.62, y + h * 0.15),
-            (x + w * 0.82, y + h * 0.28),
-            (x + w * 0.62, y + h * 0.41),
-        ],
-        col,
-    );
-    c.fill_polygon(
-        &[
-            (x + w * 0.38, y + h * 0.57),
-            (x + w * 0.18, y + h * 0.70),
-            (x + w * 0.38, y + h * 0.83),
-        ],
-        col,
-    );
+    let t = (w.min(h) * 0.10).max(1.4);
+    let p = |fx, fy| (x + w * fx, y + h * fy);
+    // Balanced opposing arrows form a compact, recognizable repeat loop.
+    stroke(c, p(0.28, 0.31), p(0.70, 0.31), t, col);
+    stroke(c, p(0.70, 0.31), p(0.78, 0.40), t, col);
+    stroke(c, p(0.78, 0.40), p(0.78, 0.64), t, col);
+    stroke(c, p(0.72, 0.69), p(0.30, 0.69), t, col);
+    stroke(c, p(0.30, 0.69), p(0.22, 0.60), t, col);
+    stroke(c, p(0.22, 0.60), p(0.22, 0.36), t, col);
+    c.fill_polygon(&[p(0.62, 0.17), p(0.83, 0.31), p(0.62, 0.45)], col);
+    c.fill_polygon(&[p(0.38, 0.55), p(0.17, 0.69), p(0.38, 0.83)], col);
 }
 
-pub fn speaker(c: &mut Canvas, r: Rect, col: Color) {
+pub fn speaker(c: &mut Canvas, r: Rect, muted: bool, col: Color) {
     let (w, h) = (r.w as f32, r.h as f32);
     let (x, y) = (r.x as f32, r.y as f32);
     c.fill_polygon(
@@ -133,9 +124,25 @@ pub fn speaker(c: &mut Canvas, r: Rect, col: Color) {
         ],
         col,
     );
-    let t = (w.min(h) * 0.07).max(1.0);
-    c.fill_round_rect_f(x + w * 0.73, y + h * 0.37, t, h * 0.26, t / 2.0, col);
-    c.fill_round_rect_f(x + w * 0.82, y + h * 0.25, t, h * 0.50, t / 2.0, col);
+    let t = (w.min(h) * 0.075).max(1.0);
+    let p = |fx, fy| (x + w * fx, y + h * fy);
+    if muted {
+        stroke(c, p(0.72, 0.34), p(0.91, 0.66), t, col);
+        stroke(c, p(0.91, 0.34), p(0.72, 0.66), t, col);
+    } else {
+        for (a, b) in [
+            (p(0.72, 0.37), p(0.77, 0.43)),
+            (p(0.77, 0.43), p(0.79, 0.50)),
+            (p(0.79, 0.50), p(0.77, 0.57)),
+            (p(0.77, 0.57), p(0.72, 0.63)),
+            (p(0.78, 0.24), p(0.87, 0.34)),
+            (p(0.87, 0.34), p(0.90, 0.50)),
+            (p(0.90, 0.50), p(0.87, 0.66)),
+            (p(0.87, 0.66), p(0.78, 0.76)),
+        ] {
+            stroke(c, a, b, t, col);
+        }
+    }
 }
 
 /// A music note, used as a placeholder when there is no artwork.

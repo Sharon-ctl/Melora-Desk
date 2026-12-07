@@ -63,32 +63,6 @@ pub fn visitor_data(v: &Value) -> Option<String> {
     s(v, "/responseContext/visitorData")
 }
 
-/// Extract completion strings from the nested Innertube suggestions response.
-pub fn parse_suggestions(v: &Value) -> Vec<String> {
-    let mut renderers = Vec::new();
-    find_all(v, "searchSuggestionRenderer", &mut renderers);
-    let mut out: Vec<String> = Vec::new();
-    for r in renderers {
-        let text = r
-            .pointer("/suggestion/runs")
-            .and_then(Value::as_array)
-            .map(|runs| {
-                runs.iter()
-                    .filter_map(|x| x.get("text").and_then(Value::as_str))
-                    .collect::<String>()
-            })
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| s(r, "/suggestion/simpleText"));
-        if let Some(text) = text {
-            if !out.iter().any(|x| x.eq_ignore_ascii_case(&text)) {
-                out.push(text);
-            }
-        }
-    }
-    out.truncate(8);
-    out
-}
-
 /// Asks for a square JPEG of the given size from Google's image hosts.
 pub fn art_url_sized(url: &str, px: u32) -> String {
     let host_ok = url.contains("googleusercontent.com") || url.contains("ggpht.com");

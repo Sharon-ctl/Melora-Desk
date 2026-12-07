@@ -25,7 +25,7 @@ use crate::timeutil::format_clock;
 
 const CLASS: PCWSTR = w!("MeloraFlyout");
 const TIMER_TICK: usize = 1;
-const TIMER_SUGGEST: usize = 2;
+const TIMER_SEARCH: usize = 2;
 const TIMER_OPEN: usize = 3;
 const TIMER_OVERLAY: usize = 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -79,13 +79,6 @@ struct Text {
     font: u8, // 0 title, 1 body, 2 small
     col: Color,
     align: DRAW_TEXT_FORMAT,
-}
-
-fn rows_empty_for_suggestions(view: &View, matches_query: bool) -> bool {
-    matches_query
-        && view.suggestions.is_empty()
-        && view.suggestion_error.is_some()
-        && !view.suggestions_loading
 }
 
 fn font(face: &str, px: i32, weight: i32) -> HFONT {
@@ -395,11 +388,7 @@ impl Flyout {
     fn overlay_active(&self, v: &View) -> bool {
         let query = self.search_text();
         let results_match = query.eq_ignore_ascii_case(&v.search_query);
-        let suggestions_match = query.eq_ignore_ascii_case(&v.suggestion_query);
-        (v.searching && results_match)
-            || (results_match && (!v.results.is_empty() || v.search_error.is_some()))
-            || (v.suggestions_loading && suggestions_match)
-            || (suggestions_match && (!v.suggestions.is_empty() || v.suggestion_error.is_some()))
+        results_match && (v.searching || !v.results.is_empty() || v.search_error.is_some())
     }
 
     pub fn overlay(&self, app: &App) -> bool {
@@ -410,24 +399,15 @@ impl Flyout {
         let theme = app.theme.get();
         let view = app.player.snapshot();
         let query = self.search_text();
-        let suggestions_match = query.eq_ignore_ascii_case(&view.suggestion_query);
         let results_match = query.eq_ignore_ascii_case(&view.search_query);
         let pos = app.player.position();
         let mut overlay_hasher = std::collections::hash_map::DefaultHasher::new();
         view.searching.hash(&mut overlay_hasher);
-        view.suggestions_loading.hash(&mut overlay_hasher);
         view.search_query.hash(&mut overlay_hasher);
-        view.suggestion_query.hash(&mut overlay_hasher);
         for track in &view.results {
             track.id.hash(&mut overlay_hasher);
         }
-        for suggestion in &view.suggestions {
-            suggestion.hash(&mut overlay_hasher);
-        }
         if let Some(error) = &view.search_error {
-            error.hash(&mut overlay_hasher);
-        }
-        if let Some(error) = &view.suggestion_error {
             error.hash(&mut overlay_hasher);
         }
         let overlay_key = overlay_hasher.finish();
@@ -480,9 +460,7 @@ impl Flyout {
 
             if shown {
                 c.fill_round_rect(l.art, radius, theme.field());
-                if (view.searching && results_match)
-                    || (view.suggestions_loading && suggestions_match)
-                {
+                if view.searching && results_match {
                     texts.push(Text {
                         s: "Searching…".into(),
                         r: l.art,
@@ -501,26 +479,11 @@ impl Flyout {
                         });
                     }
                 }
-                if rows_empty_for_suggestions(&view, suggestions_match) {
-                    texts.push(Text {
-                        s: "Suggestions unavailable · press Enter to search".into(),
-                        r: l.art.inflate(-sc(12), -sc(12)),
-                        font: 2,
-                        col: theme.sub(),
-                        align: DT_CENTER | DT_VCENTER,
-                    });
-                }
                 let results = if results_match {
                     &view.results[..]
                 } else {
                     &[]
                 };
-                let suggestions = if suggestions_match {
-                    &view.suggestions[..]
-                } else {
-                    &[]
-                };
-                let rows = results.len().min(l.max_rows());
                 for (i, t) in results.iter().take(l.max_rows()).enumerate() {
                     let row = l
                         .result_row(i)
@@ -559,31 +522,6 @@ impl Flyout {
                         col: theme.sub().mix(theme.fg(), overlay_progress * 0.75),
                         align: DT_LEFT | DT_VCENTER,
                     });
-                }
-                if rows == 0
-                    && !(view.searching && results_match)
-                    && !(view.suggestions_loading && suggestions_match)
-                    && view.search_error.is_none()
-                {
-                    for (i, suggestion) in suggestions.iter().take(l.max_rows()).enumerate() {
-                        let row = l
-                            .result_row(i)
-                            .offset(0, ((1.0 - overlay_progress) * sc(5) as f32) as i32);
-                        if hover_row == Some(i) {
-                            c.fill_round_rect(
-                                row.inflate(-sc(4), -sc(2)),
-                                sc(8) as f32,
-                                theme.track().with_alpha(140),
-                            );
-                        }
-                        texts.push(Text {
-                            s: suggestion.clone(),
-                            r: row.inflate(-sc(12), 0),
-                            font: 1,
-                            col: theme.sub().mix(theme.fg(), overlay_progress),
-                            align: DT_LEFT | DT_VCENTER,
-                        });
-                    }
                 }
             } else {
                 match &view.art {
@@ -755,11 +693,12 @@ impl Flyout {
             // Search field backdrop (the EDIT sits on top).
             c.fill_round_rect(l.search, l.search.h as f32 / 2.0, theme.field());
 
-            // A compact volume slider and repeat toggle keep secondary controls out of the main transport row.
+            // A compact volume slider keeps the secondary control out of the transport row.
             let volume = app.player.engine.shared.volume();
             icons::speaker(
                 &mut c,
                 Rect::new(l.volume.x - sc(21), l.volume.y, sc(16), sc(16)),
+                volume <= 0.001,
                 theme.sub(),
             );
             c.fill_round_rect(
@@ -821,8 +760,6 @@ impl Flyout {
         let query = self.search_text();
         let count = if query.eq_ignore_ascii_case(&v.search_query) {
             v.results.len()
-        } else if query.eq_ignore_ascii_case(&v.suggestion_query) {
-            v.suggestions.len()
         } else {
             0
         };
@@ -861,9 +798,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_TIMER => {
             if wparam.0 == TIMER_TICK {
                 fly.invalidate();
-            } else if wparam.0 == TIMER_SUGGEST {
-                let _ = KillTimer(Some(hwnd), TIMER_SUGGEST);
-                app.player.send(Cmd::Suggest(fly.search_text()));
+            } else if wparam.0 == TIMER_SEARCH {
+                let _ = KillTimer(Some(hwnd), TIMER_SEARCH);
+                app.player.send(Cmd::Search(fly.search_text()));
             } else if wparam.0 == TIMER_OPEN {
                 let opening = fly.st.borrow().opening.clone();
                 if let Some(a) = opening {
@@ -900,7 +837,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 && lparam.0 == fly.edit.get().0 as isize
                 && !fly.suppress_edit_change.get() =>
         {
-            let _ = SetTimer(Some(hwnd), TIMER_SUGGEST, 180, None);
+            let _ = SetTimer(Some(hwnd), TIMER_SEARCH, 240, None);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -984,8 +921,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     let view = app.player.snapshot();
                     if i < view.results.len() {
                         app.player.send(Cmd::PlayResult(i));
-                    } else if let Some(q) = view.suggestions.get(i).cloned() {
-                        app.player.send(Cmd::Search(q));
                     }
                     fly.clear_search_box();
                 } else if l.art.contains(x, y) {

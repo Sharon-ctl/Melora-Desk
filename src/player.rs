@@ -18,7 +18,7 @@ use crate::ytm::{Stream, Track, Transport, YtmClient, YtmError};
 
 /// Largest artwork edge we keep in memory (the flyout shows it at ~270 dp).
 pub const ART_PX: usize = 384;
-const MAX_RESULTS: usize = 8;
+const MAX_RESULTS: usize = 6;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -38,13 +38,9 @@ pub struct View {
     pub duration: f64,
     pub results: Vec<Track>,
     pub result_art: Vec<Option<Arc<Image>>>,
-    pub suggestions: Vec<String>,
     pub repeat: bool,
     pub shuffle: bool,
     pub searching: bool,
-    pub suggestions_loading: bool,
-    pub suggestion_error: Option<String>,
-    pub suggestion_query: String,
     pub search_error: Option<String>,
     pub search_query: String,
     pub art: Option<Arc<Image>>,
@@ -59,7 +55,6 @@ impl View {
 
 pub enum Cmd {
     Search(String),
-    Suggest(String),
     PlayTrack(Track),
     PlayResult(usize),
     ClearResults,
@@ -79,7 +74,8 @@ pub struct Player {
     pub view: Arc<Mutex<View>>,
     pub engine: Arc<Engine>,
     handle: Mutex<Option<thread::JoinHandle<()>>>,
-    suggestions: Arc<SuggestionService>,
+    search: Arc<SearchService>,
+    notify: Notify,
 }
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -98,20 +94,18 @@ impl Player {
         })));
 
         let client = Arc::new(YtmClient::new(net));
-        let suggestions = SuggestionService::spawn(client.clone(), view.clone(), notify.clone());
+        let search = SearchService::spawn(client.clone(), view.clone(), notify.clone());
         let mut worker = Worker {
             client,
             engine: engine.clone(),
             view: view.clone(),
-            notify,
+            notify: notify.clone(),
             queue: Vec::new(),
             idx: 0,
             retried: false,
             art_gen: Arc::new(Mutex::new(0)),
-            result_gen: Arc::new(Mutex::new(0)),
             repeat: false,
             shuffle: false,
-            suggestions: suggestions.clone(),
         };
         let handle = thread::Builder::new()
             .name("melora-player".into())
@@ -124,11 +118,38 @@ impl Player {
             view,
             engine,
             handle: Mutex::new(Some(handle)),
-            suggestions,
+            search,
+            notify,
         }
     }
 
     pub fn send(&self, c: Cmd) {
+        match &c {
+            Cmd::Search(query) => {
+                if !self.search.request(query.clone(), &self.view, &self.notify) {
+                    if let Ok(mut view) = self.view.lock() {
+                        view.search_query = query.trim().to_owned();
+                        view.searching = false;
+                        view.search_error = Some("Search could not be started".into());
+                    }
+                    (self.notify)();
+                }
+                return;
+            }
+            Cmd::ClearResults => {
+                self.search.cancel();
+                if let Ok(mut view) = self.view.lock() {
+                    view.results.clear();
+                    view.result_art.clear();
+                    view.search_error = None;
+                    view.searching = false;
+                }
+                (self.notify)();
+                return;
+            }
+            Cmd::PlayResult(_) => self.search.cancel(),
+            _ => {}
+        }
         let _ = self.tx.send(c);
     }
 
@@ -142,7 +163,7 @@ impl Player {
 
     pub fn shutdown(&self) {
         let _ = self.tx.send(Cmd::Quit);
-        self.suggestions.shutdown();
+        self.search.shutdown();
         if let Some(h) = self.handle.lock().unwrap().take() {
             let _ = h.join();
         }
@@ -159,42 +180,45 @@ struct Worker {
     /// Whether the current track already got its one mid-stream retry.
     retried: bool,
     art_gen: Arc<Mutex<u64>>,
-    result_gen: Arc<Mutex<u64>>,
     repeat: bool,
     shuffle: bool,
-    suggestions: Arc<SuggestionService>,
 }
 
-struct SuggestionState {
+struct SearchState {
     generation: u64,
     pending: Option<String>,
+    art_pending: Option<(u64, Vec<Track>)>,
     closed: bool,
 }
 
-struct SuggestionService {
-    state: Mutex<SuggestionState>,
+struct SearchService {
+    state: Mutex<SearchState>,
     wake: Condvar,
     available: AtomicBool,
 }
 
-impl SuggestionService {
+impl SearchService {
     fn spawn(
         client: Arc<YtmClient<Arc<dyn Transport>>>,
         view: Arc<Mutex<View>>,
         notify: Notify,
     ) -> Arc<Self> {
         let service = Arc::new(Self {
-            state: Mutex::new(SuggestionState {
+            state: Mutex::new(SearchState {
                 generation: 0,
                 pending: None,
+                art_pending: None,
                 closed: false,
             }),
             wake: Condvar::new(),
             available: AtomicBool::new(false),
         });
         let worker_service = service.clone();
+        let search_client = client.clone();
+        let search_view = view.clone();
+        let search_notify = notify.clone();
         let spawned = thread::Builder::new()
-            .name("melora-suggestions".into())
+            .name("melora-search".into())
             .stack_size(256 * 1024)
             .spawn(move || loop {
                 let (generation, query) = {
@@ -207,37 +231,117 @@ impl SuggestionService {
                     }
                     (state.generation, state.pending.take().unwrap())
                 };
-                let response = client.suggestions(&query);
-                let (suggestions, error) = match response {
+                let response = search_client.search(&query);
+                let (mut results, error) = match response {
                     Ok(values) => (values, None),
                     Err(error) => (Vec::new(), Some(error.to_string())),
                 };
-                let state = worker_service.state.lock().unwrap();
+                results.truncate(MAX_RESULTS);
+                let mut state = worker_service.state.lock().unwrap();
                 if state.generation != generation || state.closed {
                     continue;
                 }
-                drop(state);
-                if let Ok(mut v) = view.lock() {
-                    if v.suggestion_query.eq_ignore_ascii_case(&query) {
-                        v.suggestions = suggestions;
-                        v.suggestion_error = error;
-                        v.suggestions_loading = false;
-                    }
+                if let Ok(mut v) = search_view.lock() {
+                    v.search_query = query.clone();
+                    v.searching = false;
+                    v.search_error =
+                        error.or_else(|| results.is_empty().then(|| "No results".to_owned()));
+                    v.result_art = vec![None; results.len()];
+                    v.results = results.clone();
                 }
-                notify();
+                state.art_pending = Some((generation, results));
+                drop(state);
+                search_notify();
+                worker_service.wake.notify_all();
             });
-        service.available.store(spawned.is_ok(), Ordering::Release);
+        let search_ok = spawned.is_ok();
+
+        let art_service = service.clone();
+        let art_client = client;
+        let art_view = view;
+        let art_notify = notify;
+        let art_spawned = thread::Builder::new()
+            .name("melora-search-art".into())
+            .stack_size(256 * 1024)
+            .spawn(move || loop {
+                let (generation, tracks) = {
+                    let mut state = art_service.state.lock().unwrap();
+                    while state.art_pending.is_none() && !state.closed {
+                        state = art_service.wake.wait(state).unwrap();
+                    }
+                    if state.closed {
+                        return;
+                    }
+                    state.art_pending.take().unwrap()
+                };
+                for (index, track) in tracks.iter().enumerate() {
+                    let mut urls = Vec::new();
+                    if let Some(url) = &track.art_url {
+                        urls.push(art_url_sized(url, 96));
+                    }
+                    urls.push(video_thumb_url(&track.id));
+                    let mut image = None;
+                    for url in urls {
+                        let Ok(bytes) = art_client.fetch_bytes(&url) else {
+                            continue;
+                        };
+                        if let Ok(decoded) = art::decode_square(&bytes, 72, 1.0) {
+                            image = Some(Arc::new(decoded));
+                            break;
+                        }
+                    }
+                    let state = art_service.state.lock().unwrap();
+                    if state.generation != generation || state.closed {
+                        break;
+                    }
+                    if let Ok(mut v) = art_view.lock() {
+                        if let Some(slot) = v.result_art.get_mut(index) {
+                            *slot = image;
+                        }
+                    }
+                    drop(state);
+                    art_notify();
+                }
+            });
+        service
+            .available
+            .store(search_ok && art_spawned.is_ok(), Ordering::Release);
         service
     }
 
-    fn request(&self, query: String) -> bool {
+    fn request(&self, query: String, view: &Arc<Mutex<View>>, notify: &Notify) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.closed || !self.available.load(Ordering::Acquire) {
             return false;
         }
         state.generation = state.generation.wrapping_add(1);
-        state.pending = Some(query);
-        self.wake.notify_one();
+        let query = query.trim().to_owned();
+        if query.is_empty() {
+            state.pending = None;
+            state.art_pending = None;
+            if let Ok(mut v) = view.lock() {
+                v.search_query.clear();
+                v.searching = false;
+                v.search_error = None;
+                v.results.clear();
+                v.result_art.clear();
+            }
+            drop(state);
+            self.wake.notify_all();
+            notify();
+            return true;
+        }
+        state.pending = Some(query.clone());
+        if let Ok(mut v) = view.lock() {
+            v.search_query = query;
+            v.searching = true;
+            v.search_error = None;
+            v.results.clear();
+            v.result_art.clear();
+        }
+        drop(state);
+        self.wake.notify_all();
+        notify();
         true
     }
 
@@ -245,14 +349,16 @@ impl SuggestionService {
         let mut state = self.state.lock().unwrap();
         state.generation = state.generation.wrapping_add(1);
         state.pending = None;
-        self.wake.notify_one();
+        state.art_pending = None;
+        self.wake.notify_all();
     }
 
     fn shutdown(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         state.pending = None;
-        self.wake.notify_one();
+        state.art_pending = None;
+        self.wake.notify_all();
     }
 }
 
@@ -270,22 +376,18 @@ impl Worker {
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 Cmd::Quit => break,
-                Cmd::Search(q) => self.search(&q),
-                Cmd::Suggest(q) => self.suggest(&q),
-                Cmd::ClearResults => self.update(|v| {
-                    self.suggestions.cancel();
-                    v.results.clear();
-                    v.result_art.clear();
-                    v.suggestions.clear();
-                    v.search_error = None;
-                    v.suggestions_loading = false;
-                    v.suggestion_error = None;
-                }),
+                // Search and clear are handled directly by Player::send so
+                // autocomplete never waits behind playback network work.
+                Cmd::Search(_) | Cmd::ClearResults => {}
                 Cmd::PlayTrack(t) => self.start_queue(t),
                 Cmd::PlayResult(i) => {
                     let t = self.view.lock().unwrap().results.get(i).cloned();
                     if let Some(t) = t {
-                        self.update(|v| v.results.clear());
+                        self.update(|v| {
+                            v.results.clear();
+                            v.result_art.clear();
+                            v.searching = false;
+                        });
                         self.start_queue(t);
                     }
                 }
@@ -319,74 +421,6 @@ impl Worker {
             }
         }
         self.engine.stop();
-    }
-
-    fn search(&mut self, q: &str) {
-        self.suggestions.cancel();
-        self.update(|v| {
-            v.searching = true;
-            v.search_error = None;
-            v.suggestions.clear();
-            v.suggestions_loading = false;
-            v.suggestion_error = None;
-            v.search_query = q.trim().to_owned();
-        });
-        let r = self.client.search(q);
-        self.update(|v| {
-            v.searching = false;
-            match r {
-                Ok(mut t) => {
-                    t.truncate(MAX_RESULTS);
-                    v.suggestions.clear();
-                    v.suggestions_loading = false;
-                    v.suggestion_error = None;
-                    v.result_art = vec![None; t.len()];
-                    if t.is_empty() {
-                        v.search_error = Some("No results".into());
-                    }
-                    v.results = t;
-                }
-                Err(e) => {
-                    v.results.clear();
-                    v.result_art.clear();
-                    v.search_error = Some(e.to_string());
-                }
-            }
-        });
-        let tracks = self.view.lock().unwrap().results.clone();
-        if !tracks.is_empty() {
-            self.fetch_result_art(tracks);
-        }
-    }
-
-    fn suggest(&mut self, q: &str) {
-        if q.trim().is_empty() {
-            self.suggestions.cancel();
-            self.update(|v| {
-                v.suggestions.clear();
-                v.suggestions_loading = false;
-                v.suggestion_error = None;
-                v.results.clear();
-                v.result_art.clear();
-                v.search_error = None;
-            });
-            return;
-        }
-        self.update(|v| {
-            v.results.clear();
-            v.result_art.clear();
-            v.suggestions.clear();
-            v.suggestions_loading = true;
-            v.suggestion_error = None;
-            v.suggestion_query = q.trim().to_owned();
-            v.search_error = None;
-        });
-        if !self.suggestions.request(q.trim().to_owned()) {
-            self.update(|v| {
-                v.suggestions_loading = false;
-                v.suggestion_error = Some("Suggestions could not be started".into());
-            });
-        }
     }
 
     fn start_queue(&mut self, t: Track) {
@@ -599,51 +633,6 @@ impl Worker {
                     drop(v);
                     notify();
                     return;
-                }
-            });
-    }
-
-    fn fetch_result_art(&self, tracks: Vec<Track>) {
-        let generation = {
-            let mut g = self.result_gen.lock().unwrap();
-            *g += 1;
-            *g
-        };
-        let client = self.client.clone();
-        let view = self.view.clone();
-        let notify = self.notify.clone();
-        let gen_cell = self.result_gen.clone();
-        let _ = thread::Builder::new()
-            .name("melora-search-art".into())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                for (i, track) in tracks.iter().enumerate() {
-                    if *gen_cell.lock().unwrap() != generation {
-                        return;
-                    }
-                    let mut urls = Vec::new();
-                    if let Some(url) = &track.art_url {
-                        urls.push(art_url_sized(url, 96));
-                    }
-                    urls.push(video_thumb_url(&track.id));
-                    for url in urls {
-                        let Ok(bytes) = client.fetch_bytes(&url) else {
-                            continue;
-                        };
-                        let Ok(img) = art::decode_square(&bytes, 72, 1.0) else {
-                            continue;
-                        };
-                        if *gen_cell.lock().unwrap() != generation {
-                            return;
-                        }
-                        if let Ok(mut v) = view.lock() {
-                            if let Some(slot) = v.result_art.get_mut(i) {
-                                *slot = Some(Arc::new(img));
-                            }
-                        }
-                        notify();
-                        break;
-                    }
                 }
             });
     }

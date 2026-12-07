@@ -99,26 +99,6 @@ impl<T: Transport> YtmClient<T> {
         Ok(Vec::new())
     }
 
-    /// Lightweight anonymous search-as-you-type suggestions.
-    pub fn suggestions(&self, query: &str) -> Result<Vec<String>, YtmError> {
-        let query = query.trim();
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-        let body = json!({
-            "context": clients::web_remix_context(self.visitor().as_deref()),
-            "input": query,
-        });
-        let v = self.post(
-            MUSIC_HOST,
-            "music/get_search_suggestions",
-            self.music_headers(),
-            &body,
-        )?;
-        self.remember_visitor(&v);
-        Ok(parse::parse_suggestions(&v))
-    }
-
     /// Radio-style queue that follows `video_id` (what YouTube Music
     /// autoplays next).
     pub fn up_next(&self, video_id: &str) -> Result<Vec<Track>, YtmError> {

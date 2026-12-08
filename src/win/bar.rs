@@ -6,6 +6,7 @@
 //! acrylic, third-party skins).
 
 use std::cell::{Cell, RefCell};
+use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
@@ -17,6 +18,7 @@ use super::app::{self, App};
 use super::surface::Surface;
 use super::theme::Theme;
 use super::util::{hi_i16, lo_i16, wide};
+use crate::anim::{approach, lerp};
 use crate::canvas::{Canvas, Color};
 use crate::icons;
 use crate::layout::{bar_layout, place_bar, scale, BarLayout, Edge, Hit, Rect};
@@ -25,6 +27,14 @@ use crate::player::{Status, View};
 const CLASS: PCWSTR = w!("MeloraBar");
 // WM_MOUSELEAVE is not exposed by windows 0.61's generated constants.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_ANIM: usize = 1;
+
+// Animated values: prev, play, next, art, enabled.
+const A_PREV: usize = 0;
+const A_PLAY: usize = 1;
+const A_NEXT: usize = 2;
+const A_ART: usize = 3;
+const A_EN: usize = 4;
 
 struct BarState {
     layout: BarLayout,
@@ -35,6 +45,8 @@ struct BarState {
     surf: Option<Surface>,
     shown: bool,
     edge: Edge,
+    amt: [f32; 5],
+    last_frame: Option<Instant>,
 }
 
 pub struct Bar {
@@ -55,6 +67,8 @@ impl Bar {
                 surf: None,
                 shown: false,
                 edge: Edge::Bottom,
+                amt: [0.0; 5],
+                last_frame: None,
             }),
         }
     }
@@ -170,6 +184,7 @@ impl Bar {
             s.surf = None;
             s.hover = None;
             s.pressed = None;
+            s.last_frame = None;
             w
         };
         if was {
@@ -191,10 +206,42 @@ impl Bar {
         let layout = s.layout;
         let (hover, pressed) = (s.hover, s.pressed);
         let rect = s.rect;
+
+        // Ease hover highlights and the enabled/greyed-out state.
+        let has_track = view.track.is_some();
+        let targets = [
+            (hover == Some(Hit::Prev) && has_track) as u8 as f32,
+            (hover == Some(Hit::Play) && has_track) as u8 as f32,
+            (hover == Some(Hit::Next) && has_track) as u8 as f32,
+            (hover == Some(Hit::Art)) as u8 as f32,
+            has_track as u8 as f32,
+        ];
+        let now = Instant::now();
+        let first = s.last_frame.is_none();
+        let dt = s.last_frame.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.05));
+        s.last_frame = Some(now);
+        let mut moving = false;
+        for i in 0..5 {
+            if first {
+                s.amt[i] = targets[i];
+            } else {
+                let mut v = s.amt[i];
+                moving |= approach(&mut v, targets[i], dt, if i == A_EN { 0.14 } else { 0.07 });
+                s.amt[i] = v;
+            }
+        }
+        let amt = s.amt;
+        unsafe {
+            if moving {
+                SetTimer(Some(hwnd), TIMER_ANIM, 16, None);
+            } else {
+                let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+            }
+        }
         let Some(surf) = s.surf.as_mut() else { return };
         {
             let mut c = Canvas::new(surf.pixels(), w, h);
-            draw(&mut c, &layout, &view, &theme, hover, pressed);
+            draw(&mut c, &layout, &view, &theme, pressed, &amt);
         }
         unsafe {
             let _ = GdiFlush();
@@ -242,57 +289,59 @@ impl Bar {
     }
 }
 
-fn draw(
-    c: &mut Canvas,
-    l: &BarLayout,
-    v: &View,
-    theme: &Theme,
-    hover: Option<Hit>,
-    pressed: Option<Hit>,
-) {
+fn draw(c: &mut Canvas, l: &BarLayout, v: &View, theme: &Theme, pressed: Option<Hit>, amt: &[f32; 5]) {
     // Alpha 1 keeps the whole bar hit-testable while staying invisible.
     c.clear(Color::rgba(0, 0, 0, 1));
+    let en = amt[A_EN];
+    let has_track = v.track.is_some();
 
-    // Artwork.
-    let radius = l.art.w as f32 * 0.2;
+    // Rounded, bordered container so the player reads as one control.
+    let inset = (l.art.x * 2 / 5).max(1);
+    let boxr = Rect::new(inset, inset, l.w - 2 * inset, l.h - 2 * inset);
+    let rad = boxr.w.min(boxr.h) as f32 * 0.26;
+    let hover_any = amt[A_PREV].max(amt[A_PLAY]).max(amt[A_NEXT]).max(amt[A_ART]);
+    let fill = theme.container();
+    c.fill_round_rect(boxr, rad, fill.with_alpha((fill.a as f32 * (1.0 + 0.8 * hover_any)) as u8));
+    let bw = (l.h as f32 / 44.0).max(1.0);
+    let border = theme.container_border();
+    c.stroke_round_rect(boxr, rad, bw, border.with_alpha((border.a as f32 * (0.85 + 0.15 * hover_any)) as u8));
+
+    // Artwork, or the Melora logo when nothing is loaded.
+    let art_radius = l.art.w as f32 * 0.2;
     match &v.art {
-        Some(img) => c.draw_image(img, l.art, radius),
-        None => {
-            icons::logo(c, l.art, theme.accent_ui());
-        }
+        Some(img) => c.draw_image(img, l.art, art_radius),
+        None => icons::logo(c, l.art, theme.accent_ui()),
     }
-    if hover == Some(Hit::Art) || pressed == Some(Hit::Art) {
-        c.fill_round_rect(l.art, radius, Color::rgba(255, 255, 255, 36));
+    if amt[A_ART] > 0.01 || pressed == Some(Hit::Art) {
+        let a = if pressed == Some(Hit::Art) { 52.0 } else { 36.0 * amt[A_ART] };
+        c.fill_round_rect(l.art, art_radius, Color::rgba(255, 255, 255, a as u8));
     }
 
-    let idle = v.track.is_none();
-    let alpha = if idle { 110 } else { 255 };
-    let ink = theme.icon().with_alpha(alpha);
-    for (r, hit) in [(l.prev, Hit::Prev), (l.next, Hit::Next)] {
-        let bg = if pressed == Some(hit) {
-            Some(theme.pressed())
-        } else if hover == Some(hit) {
-            Some(theme.hover())
-        } else {
-            None
-        };
-        if let Some(bg) = bg {
-            c.fill_round_rect(r, r.w as f32 / 2.0, bg);
+    // Transport: greyed out until a song is loaded.
+    let ink = theme.icon().with_alpha(lerp(80.0, 255.0, en) as u8);
+    for (r, hit, i) in [(l.prev, Hit::Prev, A_PREV), (l.next, Hit::Next, A_NEXT)] {
+        if pressed == Some(hit) && has_track {
+            c.fill_round_rect(r, r.w as f32 / 2.0, theme.pressed());
+        } else if amt[i] > 0.01 {
+            let hv = theme.hover();
+            c.fill_round_rect(r, r.w as f32 / 2.0, hv.with_alpha((hv.a as f32 * amt[i]) as u8));
         }
     }
     icons::prev(c, l.prev, ink);
-    let play_bg = if pressed == Some(Hit::Play) {
-        theme.accent_ui().mix(theme.fg(), 0.18)
-    } else if hover == Some(Hit::Play) {
-        theme.accent_ui().mix(theme.fg(), 0.1)
+    let base = theme.track().mix(theme.accent_ui(), en);
+    let play_bg = if pressed == Some(Hit::Play) && has_track {
+        base.mix(theme.fg(), 0.18)
     } else {
-        theme.accent_ui()
+        base.mix(theme.fg(), 0.1 * amt[A_PLAY])
     };
-    c.fill_round_rect(l.play, l.play.w as f32 / 2.0, play_bg);
+    let grow = if pressed == Some(Hit::Play) && has_track { 0.94 } else { 1.0 + 0.04 * amt[A_PLAY] };
+    let (pcx, pcy) = (l.play.x as f32 + l.play.w as f32 / 2.0, l.play.y as f32 + l.play.h as f32 / 2.0);
+    c.fill_circle(pcx, pcy, l.play.w as f32 / 2.0 * grow, play_bg);
+    let glyph = Color::rgb(255, 255, 255).with_alpha(lerp(150.0, 255.0, en) as u8);
     match v.status() {
-        Status::Playing => icons::pause(c, l.play, Color::rgb(255, 255, 255)),
-        Status::Loading => icons::pause(c, l.play, Color::rgba(255, 255, 255, 180)),
-        _ => icons::play(c, l.play, Color::rgb(255, 255, 255)),
+        Status::Playing => icons::pause(c, l.play, glyph),
+        Status::Loading => icons::pause(c, l.play, glyph.with_alpha(150)),
+        _ => icons::play(c, l.play, glyph),
     }
     icons::next(c, l.next, ink);
 }
@@ -304,6 +353,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     let bar = &app.bar;
     match msg {
         WM_MOUSEACTIVATE => LRESULT(3), // MA_NOACTIVATE
+        WM_TIMER => {
+            if wparam.0 == TIMER_ANIM {
+                bar.redraw(&app);
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let hit = bar.hit_at(lparam);
             let start_track = {

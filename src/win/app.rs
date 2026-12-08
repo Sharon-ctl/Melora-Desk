@@ -38,6 +38,10 @@ pub(super) const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 10;
 const TIMER_RELAYOUT: usize = 1;
 const TIMER_TRIM: usize = 2;
 const TIMER_SAFETY: usize = 3;
+const TIMER_PAUSE: usize = 4;
+
+/// A song left paused this long is dropped and the player returns to its start screen.
+const PAUSE_RESET_MS: u32 = 5 * 60 * 1000;
 
 fn version_tuple(version: &str) -> Vec<u64> {
     version
@@ -161,6 +165,10 @@ impl App {
         });
     }
     pub fn act(&self, hit: Hit) {
+        // With nothing loaded the transport buttons are greyed out and inert.
+        if hit != Hit::Art && self.player.snapshot().track.is_none() {
+            return;
+        }
         match hit {
             Hit::Prev => self.player.send(Cmd::Prev),
             Hit::Play => self.player.send(Cmd::Toggle),
@@ -294,6 +302,13 @@ impl App {
         let changed = self.last_status.borrow().as_ref() != Some(&st);
         if changed {
             *self.last_status.borrow_mut() = Some(st.clone());
+            unsafe {
+                if matches!(st, Status::Paused) {
+                    SetTimer(Some(self.ctrl.get()), TIMER_PAUSE, PAUSE_RESET_MS, None);
+                } else {
+                    let _ = KillTimer(Some(self.ctrl.get()), TIMER_PAUSE);
+                }
+            }
             if !matches!(st, Status::Playing) && !self.flyout.visible.get() {
                 self.schedule_trim();
             }
@@ -477,6 +492,10 @@ unsafe extern "system" fn ctrl_proc(
                     app.relayout();
                 }
                 TIMER_SAFETY => app.relayout(),
+                TIMER_PAUSE => {
+                    let _ = KillTimer(Some(hwnd), TIMER_PAUSE);
+                    app.player.send(Cmd::ResetIfPaused);
+                }
                 TIMER_TRIM => {
                     let _ = KillTimer(Some(hwnd), TIMER_TRIM);
                     let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);

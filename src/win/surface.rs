@@ -63,6 +63,23 @@ impl Surface {
     }
 }
 
+impl Surface {
+    /// Copy only `r` (surface coordinates) to a window DC at the same position.
+    pub fn blit_rect_to(&self, dst: HDC, r: crate::layout::Rect) {
+        let x = r.x.max(0);
+        let y = r.y.max(0);
+        let w = (r.right().min(self.w) - x).max(0);
+        let h = (r.bottom().min(self.h) - y).max(0);
+        if w == 0 || h == 0 {
+            return;
+        }
+        unsafe {
+            let _ = GdiFlush();
+            let _ = BitBlt(dst, x, y, w, h, Some(self.hdc), x, y, SRCCOPY);
+        }
+    }
+}
+
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {

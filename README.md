@@ -8,12 +8,16 @@ Melora is a lightweight Windows music player that lives on the taskbar. It searc
 - Expandable player with full song search, artwork, progress and seeking.
 - Shuffle, repeat, and volume controls.
 - Artwork-based accent colors, smooth transitions, and a Melora logo when no song is playing.
+- Rounded, bordered taskbar container with eased hover and press animations; transport buttons grey out until a song is loaded.
+- Google Material icons for every control, and the same Melora logo in the app as on the installed icon.
+- Smooth 60 fps progress bar and instant-feeling seeking.
+- A song left paused for five minutes is released and Melora returns to its start screen.
 - Settings dashboard for launch at sign-in, media keys, smooth progress, and update checks.
 - Adapts to the primary taskbar's edge and size, including left, right, top, and bottom placement.
 
 ## Install and use
 
-Download [Melora Setup](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.0/Melora-Setup-v0.5.0.exe) or the [portable app](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.0/Melora.exe). Setup requires administrator approval and includes the Microsoft Visual C++ runtimes for both x86 and x64. Launch at sign-in is selected by default and can be changed in the settings dashboard.
+Download [Melora Setup](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.1/Melora-Setup-v0.5.1.exe) or the [portable app](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.1/Melora.exe). Setup requires administrator approval and includes the Microsoft Visual C++ runtimes for both x86 and x64. Launch at sign-in is selected by default and can be changed in the settings dashboard.
 
 Click the taskbar player to open the full player. Type a song or artist to search; matching tracks and artwork appear as you type. Select a result to start playback. Right-click the taskbar player and choose **Settings** to manage preferences, or use **Quit Melora** to exit.
 
@@ -25,4 +29,4 @@ YouTube Music's unauthenticated interface can change or restrict requests. Some 
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Icons are Google Material Icons (Apache-2.0), see `assets/icons/LICENSE.txt`.

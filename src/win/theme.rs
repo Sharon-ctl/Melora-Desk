@@ -72,6 +72,23 @@ impl Theme {
         }
     }
 
+    /// Fill of the rounded container the taskbar bar sits in.
+    pub fn container(&self) -> Color {
+        if self.dark {
+            Color::rgba(255, 255, 255, 16)
+        } else {
+            Color::rgba(0, 0, 0, 11)
+        }
+    }
+
+    pub fn container_border(&self) -> Color {
+        if self.dark {
+            Color::rgba(255, 255, 255, 52)
+        } else {
+            Color::rgba(0, 0, 0, 58)
+        }
+    }
+
     pub fn pressed(&self) -> Color {
         if self.dark {
             Color::rgba(255, 255, 255, 64)

@@ -652,7 +652,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 _ => dashboard.set_update_state(Some(wparam.0 == 2), *notice),
             }
             if let Some(app) = app::get() {
-                app.flyout.invalidate();
+                if app.flyout.visible.get() {
+                    app.flyout.show(&app);
+                } else {
+                    app.flyout.invalidate();
+                }
             }
             LRESULT(0)
         }

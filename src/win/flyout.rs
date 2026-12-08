@@ -138,7 +138,7 @@ impl Flyout {
             hidden_at: Cell::new(None),
             st: RefCell::new(FlyState {
                 dpi: 96,
-                layout: flyout_layout(96),
+                layout: flyout_layout(96, false),
                 surf: None,
                 fonts: None,
                 brush: HBRUSH::default(),
@@ -236,11 +236,11 @@ impl Flyout {
     }
 
     /// (Re)build everything that depends on DPI or theme.
-    fn prepare(&self, dpi: u32, theme: &Theme) {
+    fn prepare(&self, dpi: u32, theme: &Theme, update_available: bool) {
         let mut s = self.st.borrow_mut();
         let dpi_changed = s.dpi != dpi || s.fonts.is_none();
         s.dpi = dpi;
-        s.layout = flyout_layout(dpi);
+        s.layout = flyout_layout(dpi, update_available);
         if dpi_changed {
             unsafe {
                 if let Some(f) = s.fonts.take() {
@@ -302,7 +302,7 @@ impl Flyout {
         let Some(tb) = app.tb.get() else { return };
         let already_visible = self.visible.get();
         let theme = app.theme.get();
-        self.prepare(tb.dpi, &theme);
+        self.prepare(tb.dpi, &theme, app.dashboard.update_notice().is_some());
         let l = self.st.borrow().layout;
         let (x, y) = place_flyout(
             tb.edge,

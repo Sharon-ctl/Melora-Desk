@@ -191,7 +191,8 @@ pub fn place_flyout(
 // ---------------------------------------------------------------- flyout
 
 pub const FLYOUT_W: i32 = 300;
-pub const FLYOUT_H: i32 = 554;
+pub const FLYOUT_H: i32 = 508;
+pub const FLYOUT_UPDATE_H: i32 = 554;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlyoutLayout {
@@ -216,7 +217,7 @@ pub struct FlyoutLayout {
 }
 
 /// `dpi` scales all the 96-dpi design numbers.
-pub fn flyout_layout(dpi: u32) -> FlyoutLayout {
+pub fn flyout_layout(dpi: u32, update_available: bool) -> FlyoutLayout {
     let s = |v| scale(v, dpi);
     let w = s(FLYOUT_W);
     let pad = s(16);
@@ -242,7 +243,11 @@ pub fn flyout_layout(dpi: u32) -> FlyoutLayout {
     let search = Rect::new(pad, controls_y + s(38), art_sz, s(32));
     let update = Rect::new(pad, search.bottom() + s(8), art_sz, s(42));
     let update_button = Rect::new(w - pad - s(74), update.y + s(7), s(66), s(28));
-    let h = update.bottom() + s(10);
+    let h = if update_available {
+        update.bottom() + s(10)
+    } else {
+        search.bottom() + s(14)
+    };
     FlyoutLayout {
         w,
         h,
@@ -433,7 +438,7 @@ mod tests {
     #[test]
     fn flyout_layout_is_consistent_at_all_dpis() {
         for dpi in [96, 120, 144, 192] {
-            let l = flyout_layout(dpi);
+            let l = flyout_layout(dpi, false);
             assert_eq!(l.w, scale(300, dpi));
             assert!(l.search.bottom() < l.h);
             assert!(l.art.bottom() < l.title.y);
@@ -443,11 +448,12 @@ mod tests {
             assert_eq!(l.progress_fraction(l.progress.x - 10), 0.0);
             assert_eq!(l.progress_fraction(l.progress.right() + 10), 1.0);
         }
-        let l = flyout_layout(96);
+        let l = flyout_layout(96, false);
         assert!(
             (l.h - FLYOUT_H).abs() <= 4,
             "design height drifted: {}",
             l.h
         );
+        assert_eq!(flyout_layout(96, true).h, FLYOUT_UPDATE_H);
     }
 }

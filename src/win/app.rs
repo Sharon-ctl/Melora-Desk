@@ -481,15 +481,28 @@ pub fn context_menu(app: &App, owner: HWND, edge: Edge) {
         let _ = AppendMenuW(menu, MF_STRING, 4, w!("Quit Melora"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
+        // Anchor the menu to the screen side of the taskbar. Using the raw
+        // cursor position puts its lower/right edge inside Explorer's band,
+        // where the taskbar covers half of the menu.
+        let taskbar = app.tb.get();
+        if let Some(tb) = taskbar {
+            match edge {
+                Edge::Bottom => pt.y = tb.rect.y - 1,
+                Edge::Top => pt.y = tb.rect.bottom() + 1,
+                Edge::Left => pt.x = tb.rect.right() + 1,
+                Edge::Right => pt.x = tb.rect.x - 1,
+            }
+        }
         let _ = SetForegroundWindow(owner);
         let align = match edge {
             Edge::Bottom => TPM_BOTTOMALIGN,
-            Edge::Right => TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
-            _ => TPM_TOPALIGN,
+            Edge::Right => TPM_RIGHTALIGN | TPM_TOPALIGN,
+            Edge::Left => TPM_LEFTALIGN | TPM_TOPALIGN,
+            Edge::Top => TPM_TOPALIGN,
         };
         let cmd = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | align,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_WORKAREA | align,
             pt.x,
             pt.y,
             Some(0),

@@ -59,6 +59,7 @@ struct FlyState {
     queue_open: bool,
     queue_scroll: usize,
     hover_queue_row: Option<usize>,
+    hover_queue_action: Option<(usize, usize)>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     tracking: bool,
@@ -150,6 +151,7 @@ impl Flyout {
                 queue_open: false,
                 queue_scroll: 0,
                 hover_queue_row: None,
+                hover_queue_action: None,
                 hover: None,
                 pressed: None,
                 tracking: false,
@@ -649,6 +651,7 @@ impl Flyout {
         let queue_open = s.queue_open;
         let queue_scroll = s.queue_scroll;
         let hover_queue_row = s.hover_queue_row;
+        let hover_queue_action = s.hover_queue_action;
         let targets = [
             (hover == Some(Hit::Prev) && has_track) as u8 as f32,
             (hover == Some(Hit::Play) && has_track) as u8 as f32,
@@ -856,22 +859,35 @@ impl Flyout {
                             c.fill_round_rect(row.inflate(-sc(1), -sc(2)), sc(7) as f32, theme.track());
                         }
                         let track = &view.queue[queue_pos];
+                        let thumbnail = Rect::new(row.x + sc(4), row.y + (row.h - sc(32)) / 2, sc(32), sc(32));
+                        if let Some(Some(image)) = view.queue_art.get(&track.id) {
+                            c.draw_image(image, thumbnail, sc(6) as f32);
+                        } else {
+                            c.fill_round_rect(thumbnail, sc(6) as f32, theme.track());
+                            icons::note(&mut c, thumbnail.inflate(-sc(7), -sc(7)), theme.sub());
+                        }
                         texts.push(Text {
                             s: track.title.clone(),
-                            r: Rect::new(row.x + sc(5), row.y + sc(3), row.w - sc(78), sc(21)),
+                            r: Rect::new(row.x + sc(42), row.y + sc(3), row.w - sc(126), sc(21)),
                             font: 2,
                             col: theme.fg(),
                             align: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                         });
                         texts.push(Text {
                             s: track.artist.clone(),
-                            r: Rect::new(row.x + sc(5), row.y + sc(23), row.w - sc(78), sc(19)),
+                            r: Rect::new(row.x + sc(42), row.y + sc(23), row.w - sc(126), sc(19)),
                             font: 2,
                             col: theme.sub(),
                             align: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                         });
                         for action in 0..3 {
                             let r = l.queue_action(visible, action);
+                            let fill = if hover_queue_action == Some((visible, action)) {
+                                theme.hover()
+                            } else {
+                                theme.bg()
+                            };
+                            c.fill_round_rect(r, sc(6) as f32, fill);
                             let label = match action {
                                 0 => "↑",
                                 1 => "↓",
@@ -880,7 +896,7 @@ impl Flyout {
                             texts.push(Text {
                                 s: label.into(),
                                 r,
-                                font: 2,
+                                font: 1,
                                 col: if action == 0 && relative == 0 { theme.sub() } else { theme.fg() },
                                 align: DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                             });
@@ -1202,6 +1218,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             } else {
                 let row = fly.row_at(&app, x, y);
                 let queue_row = fly.queue_row_at(&app, x, y);
+                let queue_action = queue_row.and_then(|row| {
+                    let layout = fly.st.borrow().layout;
+                    (0..3)
+                        .find(|&action| layout.queue_action(row, action).contains(x, y))
+                        .map(|action| (row, action))
+                });
                 let hit = {
                     let state = fly.st.borrow();
                     if state.layout.prev.contains(x, y) {
@@ -1224,12 +1246,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     let c = s.prog_hover != prog_hover
                         || s.hover_row != row
                         || s.hover_queue_row != queue_row
+                        || s.hover_queue_action != queue_action
                         || s.hover != hit
                         || s.repeat_hover != repeat_hover
                         || s.shuffle_hover != shuffle_hover;
                     s.prog_hover = prog_hover;
                     s.hover_row = row;
                     s.hover_queue_row = queue_row;
+                    s.hover_queue_action = queue_action;
                     s.hover = hit;
                     s.repeat_hover = repeat_hover;
                     s.shuffle_hover = shuffle_hover;
@@ -1256,6 +1280,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             state.hover = None;
             state.hover_row = None;
             state.hover_queue_row = None;
+            state.hover_queue_action = None;
             state.repeat_hover = false;
             state.shuffle_hover = false;
             state.prog_hover = false;

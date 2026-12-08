@@ -39,6 +39,7 @@ const TIMER_RELAYOUT: usize = 1;
 const TIMER_TRIM: usize = 2;
 const TIMER_SAFETY: usize = 3;
 const TIMER_PAUSE: usize = 4;
+const TIMER_STARTUP: usize = 5;
 
 /// A song left paused this long is dropped and the player returns to its start screen.
 const PAUSE_RESET_MS: u32 = 5 * 60 * 1000;
@@ -78,6 +79,7 @@ pub struct App {
     hotkeys_registered: Cell<bool>,
     hooks: RefCell<Vec<HWINEVENTHOOK>>,
     hooked_pid: Cell<u32>,
+    startup_retries: Cell<u8>,
     last_status: RefCell<Option<Status>>,
 }
 
@@ -557,6 +559,14 @@ unsafe extern "system" fn ctrl_proc(
                     app.relayout();
                 }
                 TIMER_SAFETY => app.relayout(),
+                TIMER_STARTUP => {
+                    app.relayout();
+                    let retries = app.startup_retries.get().saturating_add(1);
+                    app.startup_retries.set(retries);
+                    if retries >= 12 {
+                        let _ = KillTimer(Some(hwnd), TIMER_STARTUP);
+                    }
+                }
                 TIMER_PAUSE => {
                     let _ = KillTimer(Some(hwnd), TIMER_PAUSE);
                     app.player.send(Cmd::ResetIfPaused);
@@ -654,6 +664,7 @@ pub fn run() {
             hotkeys_registered: Cell::new(false),
             hooks: RefCell::new(Vec::new()),
             hooked_pid: Cell::new(0),
+            startup_retries: Cell::new(0),
             last_status: RefCell::new(None),
         });
         APP.with(|a| *a.borrow_mut() = Some(app.clone()));
@@ -695,6 +706,7 @@ pub fn run() {
         SetTimer(Some(ctrl), TIMER_SAFETY, 15_000, None);
 
         app.relayout();
+        SetTimer(Some(ctrl), TIMER_STARTUP, 250, None);
         app.schedule_trim();
 
         let mut msg = MSG::default();

@@ -4,6 +4,7 @@
 //! blocks on the network. The UI reads a [`View`] snapshot and is told to
 //! repaint through the `notify` callback.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -42,6 +43,7 @@ pub struct View {
     /// Playback order, including the current item at `queue_index`.
     pub queue: Vec<Track>,
     pub queue_index: usize,
+    pub queue_art: HashMap<String, Option<Arc<Image>>>,
     pub repeat: bool,
     pub shuffle: bool,
     pub searching: bool,
@@ -111,12 +113,23 @@ impl Player {
 
         let client = Arc::new(YtmClient::new(net));
         let search = SearchService::spawn(client.clone(), view.clone(), notify.clone());
+        let (queue_art_tx, queue_art_rx) = mpsc::channel();
+        let queue_art_client = client.clone();
+        let queue_art_view = view.clone();
+        let queue_art_notify = notify.clone();
+        let _ = thread::Builder::new()
+            .name("melora-queue-art".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                queue_art_worker(queue_art_rx, queue_art_client, queue_art_view, queue_art_notify)
+            });
         let mut worker = Worker {
             client,
             engine: engine.clone(),
             view: view.clone(),
             notify: notify.clone(),
             queue: Vec::new(),
+            queue_art_tx,
             idx: 0,
             retried: false,
             art_gen: Arc::new(Mutex::new(0)),
@@ -192,6 +205,7 @@ struct Worker {
     view: Arc<Mutex<View>>,
     notify: Notify,
     queue: Vec<Track>,
+    queue_art_tx: Sender<Vec<Track>>,
     idx: usize,
     /// Whether the current track already got its one mid-stream retry.
     retried: bool,
@@ -378,6 +392,96 @@ impl SearchService {
     }
 }
 
+fn queue_art_worker(
+    rx: Receiver<Vec<Track>>,
+    client: Arc<YtmClient<Arc<dyn Transport>>>,
+    view: Arc<Mutex<View>>,
+    notify: Notify,
+) {
+    let mut tracks = Vec::new();
+    let mut images: HashMap<String, Option<Arc<Image>>> = HashMap::new();
+    loop {
+        if tracks.is_empty() {
+            match rx.recv() {
+                Ok(next) => {
+                    tracks = next;
+                    if tracks.is_empty() {
+                        images.clear();
+                        if let Ok(mut current) = view.lock() {
+                            current.queue_art.clear();
+                        }
+                        notify();
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+        while let Ok(next) = rx.try_recv() {
+            tracks = next;
+        }
+        let ids: std::collections::HashSet<&str> =
+            tracks.iter().map(|track| track.id.as_str()).collect();
+        images.retain(|id, _| ids.contains(id.as_str()));
+
+        if let Some(track) = tracks
+            .iter()
+            .find(|track| !images.contains_key(&track.id))
+            .cloned()
+        {
+            let image = fetch_queue_art(&client, &track);
+            images.insert(track.id, image);
+            while let Ok(next) = rx.try_recv() {
+                tracks = next;
+            }
+            let ids: std::collections::HashSet<&str> =
+                tracks.iter().map(|track| track.id.as_str()).collect();
+            images.retain(|id, _| ids.contains(id.as_str()));
+            if let Ok(mut current) = view.lock() {
+                current.queue_art.clone_from(&images);
+            }
+            notify();
+        } else {
+            if let Ok(mut current) = view.lock() {
+                current.queue_art.clone_from(&images);
+            }
+            notify();
+            match rx.recv() {
+                Ok(next) => {
+                    tracks = next;
+                    if tracks.is_empty() {
+                        images.clear();
+                        if let Ok(mut current) = view.lock() {
+                            current.queue_art.clear();
+                        }
+                        notify();
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+fn fetch_queue_art(
+    client: &YtmClient<Arc<dyn Transport>>,
+    track: &Track,
+) -> Option<Arc<Image>> {
+    let mut urls = Vec::new();
+    if let Some(url) = &track.art_url {
+        urls.push(art_url_sized(url, 96));
+    }
+    urls.push(video_thumb_url(&track.id));
+    for url in urls {
+        let Ok(bytes) = client.fetch_bytes(&url) else {
+            continue;
+        };
+        if let Ok(image) = art::decode_square(&bytes, 72, 1.0) {
+            return Some(Arc::new(image));
+        }
+    }
+    None
+}
+
 impl Worker {
     fn update(&self, f: impl FnOnce(&mut View)) {
         f(&mut self.view.lock().unwrap());
@@ -472,6 +576,7 @@ impl Worker {
             v.queue.clear();
             v.queue_index = 0;
         });
+        let _ = self.queue_art_tx.send(Vec::new());
     }
 
     fn start_queue(&mut self, t: Track) {
@@ -520,6 +625,7 @@ impl Worker {
             v.queue.clone_from(&self.queue);
             v.queue_index = self.idx;
         });
+        let _ = self.queue_art_tx.send(self.queue.clone());
     }
 
     fn toggle(&mut self) {
@@ -634,6 +740,7 @@ impl Worker {
             v.queue.clone_from(&self.queue);
             v.queue_index = self.idx;
         });
+        let _ = self.queue_art_tx.send(self.queue.clone());
         if resume_at.is_none() {
             self.fetch_art(&track);
         }
@@ -959,6 +1066,9 @@ mod tests {
         wait_for(&p, "next track", |v| {
             v.track.as_ref().map(|t| t.id.as_str()) == Some("CCCCCCCCCCC")
                 && v.status() == Status::Playing
+        });
+        wait_for(&p, "queue artwork", |v| {
+            matches!(v.queue_art.get("CCCCCCCCCCC"), Some(Some(_)))
         });
         assert!(notifies.load(Ordering::SeqCst) > 4);
 

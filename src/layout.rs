@@ -290,18 +290,18 @@ impl FlyoutLayout {
 
     pub fn queue_row(&self, visible_index: usize) -> Rect {
         Rect::new(
-            self.art.x + self.row_h / 8,
+            self.art.x + self.row_h / 6,
             self.art.y + self.row_h + self.row_h * visible_index as i32,
-            self.art.w - self.row_h / 4,
+            self.art.w - self.row_h / 3,
             self.row_h,
         )
     }
 
     pub fn queue_action(&self, visible_index: usize, action: usize) -> Rect {
         let row = self.queue_row(visible_index);
-        let side = row.h * 5 / 12;
+        let side = row.h * 11 / 20;
         let gap = row.h / 24;
-        let x = row.right() - side - gap - action as i32 * (side + gap);
+        let x = row.right() - 3 * side - 2 * gap + action as i32 * (side + gap);
         Rect::new(x, row.y + (row.h - side) / 2, side, side)
     }
 

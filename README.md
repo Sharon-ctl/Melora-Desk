@@ -6,7 +6,7 @@ Melora is a lightweight Windows music player that lives on the taskbar. It searc
 
 - Compact taskbar player with artwork, previous, play/pause, and next controls.
 - Expandable player with full song search, artwork, progress and seeking.
-- Queue panel to view upcoming tracks, play one immediately, reorder or remove it, and add search results to the queue.
+- Queue panel with track artwork and clear controls to view, play, reorder or remove upcoming tracks, and add search results to the queue.
 - Shuffle, repeat, and volume controls.
 - Artwork-based accent colors, smooth transitions, and a Melora logo when no song is playing.
 - The idle interface uses Melora's bright pink icon accent; the settings dashboard and expanded player are 80% opaque.

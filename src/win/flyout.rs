@@ -91,6 +91,7 @@ pub struct Flyout {
     pub hwnd: Cell<HWND>,
     pub edit: Cell<HWND>,
     pub visible: Cell<bool>,
+    update_checked: Cell<bool>,
     suppress_edit_change: Cell<bool>,
     hidden_at: Cell<Option<Instant>>,
     st: RefCell<FlyState>,
@@ -132,6 +133,7 @@ impl Flyout {
             hwnd: Cell::new(HWND::default()),
             edit: Cell::new(HWND::default()),
             visible: Cell::new(false),
+            update_checked: Cell::new(false),
             suppress_edit_change: Cell::new(false),
             hidden_at: Cell::new(None),
             st: RefCell::new(FlyState {
@@ -294,6 +296,9 @@ impl Flyout {
     }
 
     pub fn show(&self, app: &App) {
+        if !self.update_checked.replace(true) {
+            app.check_for_updates(false);
+        }
         let Some(tb) = app.tb.get() else { return };
         let already_visible = self.visible.get();
         let theme = app.theme.get();
@@ -899,6 +904,24 @@ impl Flyout {
 
                 // Search field backdrop (the EDIT sits on top).
                 c.fill_round_rect(l.search, l.search.h as f32 / 2.0, theme.field());
+                if let Some(version) = app.dashboard.update_notice() {
+                    c.fill_round_rect(l.update, sc(9) as f32, theme.field());
+                    c.fill_round_rect(l.update_button, sc(7) as f32, theme.accent_ui());
+                    texts.push(Text {
+                        s: format!("Update v{version} available"),
+                        r: Rect::new(l.update.x + sc(10), l.update.y, l.update.w - sc(92), l.update.h),
+                        font: 2,
+                        col: theme.fg(),
+                        align: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    });
+                    texts.push(Text {
+                        s: "Update".into(),
+                        r: l.update_button,
+                        font: 2,
+                        col: Color::rgb(255, 255, 255),
+                        align: DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    });
+                }
 
                 // Volume: speaker glyph (click to mute) + slider.
                 icons::volume(
@@ -1231,6 +1254,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         Hit::Next => Cmd::Next,
                         Hit::Art => Cmd::ClearResults,
                     });
+                }
+                if l.update_button.contains(x, y) && app.dashboard.update_notice().is_some() {
+                    app.check_for_updates(true);
                 }
                 fly.invalidate();
             }

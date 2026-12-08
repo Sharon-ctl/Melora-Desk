@@ -229,6 +229,11 @@ impl Dashboard {
         self.invalidate();
     }
 
+    pub fn update_notice(&self) -> Option<String> {
+        let state = self.state.borrow();
+        state.update_available.then(|| state.notice.clone()).flatten()
+    }
+
     fn hide(&self, app: &App) {
         let _ = unsafe { ShowWindow(self.hwnd.get(), SW_HIDE) };
         {
@@ -609,7 +614,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 Some(4) => {
                     let checking = dashboard.state.borrow().update_checking;
                     if !checking {
-                        app.check_for_updates();
+                        app.check_for_updates(true);
                     }
                 }
                 _ => {}
@@ -645,6 +650,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
                 5 => dashboard.set_update_state(None, *notice),
                 _ => dashboard.set_update_state(Some(wparam.0 == 2), *notice),
+            }
+            if let Some(app) = app::get() {
+                app.flyout.invalidate();
             }
             LRESULT(0)
         }

@@ -161,7 +161,10 @@ impl Bar {
                     }
                     let _ = SetWindowPos(
                         hwnd,
-                        Some(HWND_TOP),
+                        // Keep the player immediately above its taskbar owner.
+                        // HWND_TOP can place it behind Explorer on a fresh logon
+                        // until Explorer next refreshes its own z-order.
+                        Some(t.hwnd),
                         0,
                         0,
                         0,

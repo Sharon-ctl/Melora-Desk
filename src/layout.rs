@@ -208,6 +208,8 @@ pub struct FlyoutLayout {
     pub next: Rect,
     pub shuffle: Rect,
     pub search: Rect,
+    pub update: Rect,
+    pub update_button: Rect,
     pub volume: Rect,
     pub repeat: Rect,
     pub row_h: i32,
@@ -238,7 +240,9 @@ pub fn flyout_layout(dpi: u32) -> FlyoutLayout {
     let repeat = Rect::new(next.right() + gap, by, btn, btn);
     let volume = Rect::new(pad + s(25), controls_y + s(4), s(80), s(16));
     let search = Rect::new(pad, controls_y + s(38), art_sz, s(32));
-    let h = search.bottom() + s(14);
+    let update = Rect::new(pad, search.bottom() + s(8), art_sz, s(42));
+    let update_button = Rect::new(w - pad - s(74), update.y + s(7), s(66), s(28));
+    let h = update.bottom() + s(10);
     FlyoutLayout {
         w,
         h,
@@ -253,6 +257,8 @@ pub fn flyout_layout(dpi: u32) -> FlyoutLayout {
         next,
         shuffle,
         search,
+        update,
+        update_button,
         volume,
         repeat,
         row_h: s(48),

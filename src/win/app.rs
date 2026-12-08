@@ -99,7 +99,7 @@ fn post(msg: u32) {
 }
 
 impl App {
-    pub fn check_for_updates(&self) {
+    pub fn check_for_updates(&self, install: bool) {
         self.dashboard
             .set_update_state(None, "Checking for updates…".into());
         let hwnd = self.dashboard.hwnd.get().0 as isize;
@@ -144,6 +144,10 @@ impl App {
                         1,
                         format!("Melora is up to date (v{})", env!("CARGO_PKG_VERSION")),
                     ));
+                }
+
+                if !install {
+                    return Ok((2, tag));
                 }
 
                 let asset_name = format!("Melora-Setup-{tag}.exe");

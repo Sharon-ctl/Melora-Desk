@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::app::{self, App};
 use super::surface::Surface;
-use super::theme::{colorref, Theme};
+use super::theme::{colorref, Theme, PANEL_ALPHA};
 use super::util::{hi_i16, lo_i16, wide};
 use crate::canvas::{Canvas, Color};
 use crate::icons;
@@ -154,7 +154,7 @@ impl Dashboard {
             };
             RegisterClassExW(&class);
             let Ok(hwnd) = CreateWindowExW(
-                WS_EX_APPWINDOW,
+                WS_EX_APPWINDOW | WS_EX_LAYERED,
                 CLASS,
                 w!("Melora Settings"),
                 WS_POPUP,
@@ -170,6 +170,7 @@ impl Dashboard {
                 return;
             };
             self.hwnd.set(hwnd);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), PANEL_ALPHA, LWA_ALPHA);
             let rounded: i32 = 2;
             let _ = DwmSetWindowAttribute(
                 hwnd,

@@ -10,6 +10,8 @@ use windows::Win32::System::Registry::*;
 use super::util::{pcwstr, wide};
 use crate::canvas::Color;
 
+pub const PANEL_ALPHA: u8 = 204; // 80% opaque, 20% transparent.
+
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
@@ -36,6 +38,11 @@ fn read_dword(sub: &str, name: &str) -> Option<u32> {
 }
 
 impl Theme {
+    /// Bright Melora pink from the installed icon's pink-violet gradient.
+    pub fn brand_accent() -> Color {
+        Color::rgb(238, 76, 142)
+    }
+
     pub fn load() -> Theme {
         let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
         // The taskbar follows the *system* theme; flyout does too.

@@ -49,6 +49,45 @@ fn infer_edge(rc: Rect, mon: Rect) -> Edge {
     }
 }
 
+fn foreground_covers_monitor(tb: HWND, monitor: Rect) -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() || hwnd == tb {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == explorer_pid(tb) {
+            return false;
+        }
+
+        // Start is hosted by shell XAML windows. Don't mistake those for a
+        // full-screen app when a game remains behind the Start menu.
+        let mut class = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut class);
+        let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+        if matches!(
+            class.as_str(),
+            "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "Xaml_WindowedPopupClass"
+                | "TopLevelWindowForOverflowXamlIsland"
+        ) {
+            return false;
+        }
+
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        let rect = rect_from(rc);
+        rect.x <= monitor.x + 2
+            && rect.y <= monitor.y + 2
+            && rect.right() >= monitor.right() - 2
+            && rect.bottom() >= monitor.bottom() - 2
+    }
+}
+
 pub fn query(tb: HWND) -> Option<TaskbarInfo> {
     unsafe {
         let mut rc = RECT::default();
@@ -94,9 +133,11 @@ pub fn query(tb: HWND) -> Option<TaskbarInfo> {
 
         let dpi = GetDpiForWindow(tb).max(96);
         let thickness = if edge.vertical() { rect.w } else { rect.h };
-        // Keep the compact player available while Start, a presentation, or a
-        // full-screen app is active. The topmost bar can still receive clicks.
-        let usable = IsWindowVisible(tb).as_bool() && thickness >= 16;
+        // Stay within the taskbar's z-order and yield to full-screen content.
+        // Foreground changes (including opening Start) trigger a fresh query.
+        let usable = IsWindowVisible(tb).as_bool()
+            && thickness >= 16
+            && !foreground_covers_monitor(tb, mon);
 
         Some(TaskbarInfo {
             hwnd: tb,

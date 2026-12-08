@@ -370,7 +370,7 @@ impl App {
             .player
             .snapshot()
             .art_accent
-            .unwrap_or_else(|| Theme::load().accent);
+            .unwrap_or_else(Theme::brand_accent);
         if theme.accent != accent {
             theme.accent = accent;
             self.theme.set(theme);
@@ -530,7 +530,6 @@ unsafe extern "system" fn ctrl_proc(
             LRESULT(0)
         }
         WM_APP_RAISE => {
-            app.bar.raise();
             app.schedule_relayout();
             LRESULT(0)
         }

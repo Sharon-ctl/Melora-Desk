@@ -51,6 +51,7 @@ struct BarState {
 
 pub struct Bar {
     pub hwnd: Cell<HWND>,
+    owner: Cell<HWND>,
     st: RefCell<BarState>,
 }
 
@@ -58,6 +59,7 @@ impl Bar {
     pub fn new() -> Bar {
         Bar {
             hwnd: Cell::new(HWND::default()),
+            owner: Cell::new(HWND::default()),
             st: RefCell::new(BarState {
                 layout: bar_layout(Edge::Bottom, 40),
                 rect: Rect::default(),
@@ -86,7 +88,7 @@ impl Bar {
             RegisterClassExW(&wc);
             let title = wide("Melora");
             if let Ok(h) = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 CLASS,
                 PCWSTR(title.as_ptr()),
                 WS_POPUP,
@@ -112,22 +114,6 @@ impl Bar {
         self.st.try_borrow().map(|s| s.shown).unwrap_or(false)
     }
 
-    pub fn raise(&self) {
-        if self.is_shown() {
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd.get(),
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-        }
-    }
-
     /// Re-read the taskbar geometry, then place and repaint.
     pub fn apply(&self, app: &App) {
         let hwnd = self.hwnd.get();
@@ -144,6 +130,18 @@ impl Bar {
                 };
                 let layout = bar_layout(t.edge, thickness);
                 let rect = place_bar(t.edge, t.rect, t.tray, &layout, scale(4, t.dpi));
+                if self.owner.get() != t.hwnd {
+                    unsafe {
+                        // Follow Explorer's taskbar z-order instead of floating
+                        // globally above application windows.
+                        let _ = SetWindowLongPtrW(
+                            hwnd,
+                            GWLP_HWNDPARENT,
+                            t.hwnd.0 as isize,
+                        );
+                    }
+                    self.owner.set(t.hwnd);
+                }
                 {
                     let mut s = self.st.borrow_mut();
                     s.layout = layout;
@@ -163,12 +161,12 @@ impl Bar {
                     }
                     let _ = SetWindowPos(
                         hwnd,
-                        Some(HWND_TOPMOST),
+                        Some(HWND_TOP),
                         0,
                         0,
                         0,
                         0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                 }
             }

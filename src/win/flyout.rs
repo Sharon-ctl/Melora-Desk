@@ -1,5 +1,5 @@
 //! The flyout: big artwork, progress, transport buttons and a search box.
-//! Opaque popup, software-drawn shapes + GDI text on one back buffer.
+//! Translucent popup, software-drawn shapes + GDI text on one back buffer.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::app::{self, App};
 use super::surface::Surface;
-use super::theme::{colorref, Theme};
+use super::theme::{colorref, Theme, PANEL_ALPHA};
 use super::util::{hi_i16, lo_i16, wide};
 use crate::anim::{approach, ease_out, lerp, PosSmoother};
 use crate::canvas::{Canvas, Color, Image};
@@ -181,7 +181,7 @@ impl Flyout {
             RegisterClassExW(&wc);
             let title = wide("Melora");
             let Ok(h) = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
                 CLASS,
                 PCWSTR(title.as_ptr()),
                 WS_POPUP | WS_CLIPCHILDREN,
@@ -197,6 +197,7 @@ impl Flyout {
                 return;
             };
             self.hwnd.set(h);
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), PANEL_ALPHA, LWA_ALPHA);
             // Rounded corners on Windows 11 (ignored elsewhere).
             let round: i32 = 2;
             let _ = DwmSetWindowAttribute(

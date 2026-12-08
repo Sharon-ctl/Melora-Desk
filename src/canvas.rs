@@ -114,6 +114,14 @@ impl<'a> Canvas<'a> {
         Self { px, w, h }
     }
 
+    /// Blend one pixel with `coverage` 0..=1 (premultiplied destination).
+    pub fn plot(&mut self, x: i32, y: i32, c: Color, coverage: f32) {
+        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+            let i = (y * self.w + x) as usize;
+            blend(&mut self.px[i], c, coverage);
+        }
+    }
+
     pub fn clear(&mut self, c: Color) {
         let v = c.pack();
         let n = (self.w * self.h) as usize;
@@ -146,6 +154,25 @@ impl<'a> Canvas<'a> {
             for px in bx0..bx1 {
                 let d = rrect_sdf(px as f32 + 0.5 - cx, py as f32 + 0.5 - cy, hx, hy, rad);
                 let cov = coverage(d);
+                if cov > 0.0 {
+                    let i = (py * self.w + px) as usize;
+                    blend(&mut self.px[i], c, cov);
+                }
+            }
+        }
+    }
+
+    /// Outline of a rounded rectangle, `width` px thick, drawn inside `r`.
+    pub fn stroke_round_rect(&mut self, r: Rect, radius: f32, width: f32, c: Color) {
+        let (hx, hy) = (r.w as f32 / 2.0, r.h as f32 / 2.0);
+        let (cx, cy) = (r.x as f32 + hx, r.y as f32 + hy);
+        let rad = radius.min(hx).min(hy).max(0.0);
+        let (bx0, by0, bx1, by1) = self.bounds(r.x as f32, r.y as f32, r.right() as f32, r.bottom() as f32);
+        for py in by0..by1 {
+            for px in bx0..bx1 {
+                let d = rrect_sdf(px as f32 + 0.5 - cx, py as f32 + 0.5 - cy, hx, hy, rad);
+                // Distance from the ring's centre line, which lies width/2 inside the edge.
+                let cov = coverage((d + width / 2.0).abs() - width / 2.0);
                 if cov > 0.0 {
                     let i = (py * self.w + px) as usize;
                     blend(&mut self.px[i], c, cov);
@@ -216,6 +243,11 @@ impl<'a> Canvas<'a> {
 
     /// Draw `img` stretched into `dst` with rounded corners.
     pub fn draw_image(&mut self, img: &Image, dst: Rect, radius: f32) {
+        self.draw_image_alpha(img, dst, radius, 1.0);
+    }
+
+    /// Like [`draw_image`](Self::draw_image) with an overall opacity (for cross-fades).
+    pub fn draw_image_alpha(&mut self, img: &Image, dst: Rect, radius: f32, alpha: f32) {
         if img.w == 0 || img.h == 0 || dst.w <= 0 || dst.h <= 0 {
             return;
         }
@@ -227,7 +259,7 @@ impl<'a> Canvas<'a> {
         for py in by0..by1 {
             for px in bx0..bx1 {
                 let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
-                let cov = coverage(rrect_sdf(fx - cx, fy - cy, hx, hy, rad));
+                let cov = coverage(rrect_sdf(fx - cx, fy - cy, hx, hy, rad)) * alpha.clamp(0.0, 1.0);
                 if cov <= 0.0 {
                     continue;
                 }
@@ -252,6 +284,26 @@ fn rrect_sdf(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stroke_leaves_the_inside_empty() {
+        let mut b = buf(40, 40);
+        let mut c = Canvas::new(&mut b, 40, 40);
+        c.stroke_round_rect(Rect::new(2, 2, 36, 36), 8.0, 1.0, Color::rgb(255, 255, 255));
+        assert!(b[20 * 40 + 2] >> 24 > 200, "left edge is drawn");
+        assert_eq!(b[20 * 40 + 20] >> 24, 0, "centre stays empty");
+        assert_eq!(b[20 * 40 + 5] >> 24, 0, "inside the ring stays empty");
+    }
+
+    #[test]
+    fn image_alpha_fades() {
+        let img = Image { w: 2, h: 2, px: vec![0xFFFF_FFFF; 4] };
+        let mut b = buf(8, 8);
+        let mut c = Canvas::new(&mut b, 8, 8);
+        c.draw_image_alpha(&img, Rect::new(0, 0, 8, 8), 0.0, 0.5);
+        let a = b[4 * 8 + 4] >> 24;
+        assert!((120..=135).contains(&a), "alpha {a}");
+    }
 
     fn buf(w: i32, h: i32) -> Vec<u32> {
         vec![0; (w * h) as usize]

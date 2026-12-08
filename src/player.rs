@@ -64,6 +64,8 @@ pub enum Cmd {
     Seek(f64),
     SetRepeat(bool),
     SetShuffle(bool),
+    /// Pause timeout: if still paused, drop the song and return to the start screen.
+    ResetIfPaused,
     Ended,
     Failed(String),
     Quit,
@@ -408,6 +410,11 @@ impl Worker {
                     self.shuffle = value;
                     self.update(|v| v.shuffle = value);
                 }
+                Cmd::ResetIfPaused => {
+                    if self.status() == Status::Paused {
+                        self.reset();
+                    }
+                }
                 Cmd::Ended => {
                     if self.status() == Status::Playing {
                         if self.repeat {
@@ -421,6 +428,22 @@ impl Worker {
             }
         }
         self.engine.stop();
+    }
+
+    /// Back to the first-launch state: nothing loaded, logo shown.
+    fn reset(&mut self) {
+        self.engine.stop();
+        self.queue.clear();
+        self.idx = 0;
+        self.retried = false;
+        *self.art_gen.lock().unwrap() += 1; // discard any artwork still in flight
+        self.update(|v| {
+            v.status = Some(Status::Idle);
+            v.track = None;
+            v.duration = 0.0;
+            v.art = None;
+            v.art_accent = None;
+        });
     }
 
     fn start_queue(&mut self, t: Track) {
@@ -876,6 +899,18 @@ mod tests {
             v.track.as_ref().map(|t| t.id.as_str()) == Some("AAAAAAAAAAA")
                 && v.status() == Status::Playing
         });
+
+        // A pause that outlasts the timeout wipes the song and restores the start screen.
+        p.send(Cmd::ResetIfPaused);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(p.snapshot().status(), Status::Playing, "only a paused player resets");
+        p.send(Cmd::Toggle);
+        wait_for(&p, "paused again", |v| v.status() == Status::Paused);
+        p.send(Cmd::ResetIfPaused);
+        wait_for(&p, "reset", |v| v.status() == Status::Idle && v.track.is_none());
+        let v = p.snapshot();
+        assert!(v.art.is_none() && v.duration == 0.0);
+        assert!(!p.engine.shared.is_playing());
         p.shutdown();
     }
 

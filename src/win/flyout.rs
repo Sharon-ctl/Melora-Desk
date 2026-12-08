@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
@@ -17,7 +18,8 @@ use super::app::{self, App};
 use super::surface::Surface;
 use super::theme::{colorref, Theme};
 use super::util::{hi_i16, lo_i16, wide};
-use crate::canvas::{Canvas, Color};
+use crate::anim::{approach, ease_out, lerp, PosSmoother};
+use crate::canvas::{Canvas, Color, Image};
 use crate::icons;
 use crate::layout::{flyout_layout, place_flyout, scale, FlyoutLayout, Hit, Rect};
 use crate::player::{Cmd, Status, View};
@@ -28,6 +30,16 @@ const TIMER_TICK: usize = 1;
 const TIMER_SEARCH: usize = 2;
 const TIMER_OPEN: usize = 3;
 const TIMER_OVERLAY: usize = 4;
+const TIMER_ANIM: usize = 5;
+
+// Indices into FlyState::amt (animated 0..1 values).
+const A_PREV: usize = 0;
+const A_PLAY: usize = 1;
+const A_NEXT: usize = 2;
+const A_SHUF: usize = 3;
+const A_REP: usize = 4;
+const A_PROG: usize = 5;
+const A_EN: usize = 6;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 struct Fonts {
@@ -55,6 +67,17 @@ struct FlyState {
     opening: Option<Opening>,
     overlay_key: u64,
     overlay_started: Option<Instant>,
+    // Smoothness state.
+    t0: Instant,
+    amt: [f32; 7],
+    last_frame: Option<Instant>,
+    full_dirty: bool,
+    prog_hover: bool,
+    smoother: PosSmoother,
+    last_vol: f32,
+    shown_art: Option<Arc<Image>>,
+    prev_art: Option<Arc<Image>>,
+    art_fade: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -130,6 +153,16 @@ impl Flyout {
                 opening: None,
                 overlay_key: 0,
                 overlay_started: None,
+                t0: Instant::now(),
+                amt: [0.0; 7],
+                last_frame: None,
+                full_dirty: true,
+                prog_hover: false,
+                smoother: PosSmoother::default(),
+                last_vol: 0.8,
+                shown_art: None,
+                prev_art: None,
+                art_fade: None,
             }),
         }
     }
@@ -278,10 +311,10 @@ impl Flyout {
             (x, y)
         } else {
             match tb.edge {
-                crate::layout::Edge::Bottom => (x, y + scale(9, tb.dpi)),
-                crate::layout::Edge::Top => (x, y - scale(9, tb.dpi)),
-                crate::layout::Edge::Left => (x - scale(9, tb.dpi), y),
-                crate::layout::Edge::Right => (x + scale(9, tb.dpi), y),
+                crate::layout::Edge::Bottom => (x, y + scale(16, tb.dpi)),
+                crate::layout::Edge::Top => (x, y - scale(16, tb.dpi)),
+                crate::layout::Edge::Left => (x - scale(16, tb.dpi), y),
+                crate::layout::Edge::Right => (x + scale(16, tb.dpi), y),
             }
         };
         unsafe {
@@ -305,7 +338,7 @@ impl Flyout {
                 started: Instant::now(),
             });
             unsafe {
-                SetTimer(Some(hwnd), TIMER_OPEN, 15, None);
+                SetTimer(Some(hwnd), TIMER_OPEN, 8, None);
             }
         }
         self.refresh_timer(app);
@@ -323,6 +356,7 @@ impl Flyout {
             let _ = KillTimer(Some(hwnd), TIMER_TICK);
             let _ = KillTimer(Some(hwnd), TIMER_OPEN);
             let _ = KillTimer(Some(hwnd), TIMER_OVERLAY);
+            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         {
@@ -332,13 +366,18 @@ impl Flyout {
             s.pressed = None;
             s.opening = None;
             s.overlay_started = None;
+            s.last_frame = None;
+            s.art_fade = None;
+            s.prev_art = None;
+            s.prog_hover = false;
+            s.full_dirty = true;
         }
         app.schedule_trim();
     }
 
     fn tick_ms(app: &App) -> u32 {
         if app.settings.get().smooth_progress {
-            80
+            16
         } else {
             500
         }
@@ -361,12 +400,52 @@ impl Flyout {
         self.invalidate();
     }
 
+    /// Repaint everything.
     pub fn invalidate(&self) {
         if self.visible.get() {
+            if let Ok(mut s) = self.st.try_borrow_mut() {
+                s.full_dirty = true;
+            }
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
             }
         }
+    }
+
+    fn progress_region(l: &FlyoutLayout, dpi: u32) -> Rect {
+        let top = l.progress.y - scale(14, dpi);
+        Rect::new(1, top, l.w - 2, l.time_l.bottom() + scale(3, dpi) - top)
+    }
+
+    /// Repaint only the progress bar and the two time labels (the 60 fps path).
+    pub fn invalidate_progress(&self) {
+        if !self.visible.get() {
+            return;
+        }
+        let (l, dpi) = match self.st.try_borrow() {
+            Ok(s) => (s.layout, s.dpi),
+            Err(_) => return,
+        };
+        let r = Self::progress_region(&l, dpi);
+        let rc = RECT {
+            left: r.x,
+            top: r.y,
+            right: r.right(),
+            bottom: r.bottom(),
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd.get()), Some(&rc), false);
+        }
+    }
+
+    /// Commit a seek: keep showing the target until the decoder arrives.
+    fn commit_seek(&self, app: &App, secs: f64) {
+        {
+            let mut s = self.st.borrow_mut();
+            let now = s.t0.elapsed().as_secs_f64();
+            s.smoother.seek(secs, now);
+        }
+        app.player.send(Cmd::Seek(secs));
     }
 
     pub fn clear_search_box(&self) {
@@ -395,12 +474,115 @@ impl Flyout {
         self.overlay_active(&app.player.snapshot())
     }
 
-    fn paint(&self, app: &App, hdc: HDC) {
+    fn draw_texts(hdc: HDC, fonts: (HFONT, HFONT, HFONT), texts: &[Text]) {
+        unsafe {
+            SetBkMode(hdc, TRANSPARENT);
+            for t in texts {
+                let f = match t.font {
+                    0 => fonts.0,
+                    1 => fonts.1,
+                    _ => fonts.2,
+                };
+                SelectObject(hdc, HGDIOBJ(f.0));
+                SetTextColor(hdc, colorref(t.col));
+                let mut rc = RECT {
+                    left: t.r.x,
+                    top: t.r.y,
+                    right: t.r.right(),
+                    bottom: t.r.bottom(),
+                };
+                let mut buf: Vec<u16> = t.s.encode_utf16().collect();
+                if buf.is_empty() {
+                    continue;
+                }
+                DrawTextW(
+                    hdc,
+                    &mut buf,
+                    &mut rc,
+                    t.align | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+        }
+    }
+
+    /// Progress bar + time labels. Shared by the full and the 60 fps paths.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_progress(
+        c: &mut Canvas,
+        texts: &mut Vec<Text>,
+        theme: &Theme,
+        l: &FlyoutLayout,
+        dpi: u32,
+        frac: f64,
+        shown_secs: f64,
+        dur: f64,
+        has_track: bool,
+        hover_amt: f32,
+        en: f32,
+        dragging: bool,
+    ) {
+        let sc = |v| scale(v, dpi);
+        let p = l.progress;
+        let th = p.h as f32 + sc(2) as f32 * hover_amt;
+        let cy = p.y as f32 + p.h as f32 / 2.0;
+        let y = cy - th / 2.0;
+        c.fill_round_rect_f(
+            p.x as f32,
+            y,
+            p.w as f32,
+            th,
+            th / 2.0,
+            theme.track().with_alpha(lerp(110.0, 255.0, en) as u8),
+        );
+        let fw = p.w as f32 * frac as f32;
+        if fw > 0.4 {
+            c.fill_round_rect_f(
+                p.x as f32,
+                y,
+                fw,
+                th,
+                th / 2.0,
+                theme.accent_ui().with_alpha(lerp(120.0, 255.0, en) as u8),
+            );
+        }
+        let knob = sc(6) as f32 * if dragging { 1.15 } else { hover_amt };
+        if knob > 0.6 && has_track {
+            c.fill_circle(p.x as f32 + fw, cy, knob, theme.fg());
+        }
+        let left = if has_track {
+            format_clock(shown_secs.max(0.0) as u32)
+        } else {
+            "0:00".into()
+        };
+        let right = if dur > 0.0 {
+            format_clock(dur as u32)
+        } else {
+            "-:--".into()
+        };
+        let sub = theme.sub().with_alpha(lerp(130.0, 255.0, en) as u8);
+        texts.push(Text {
+            s: left,
+            r: l.time_l,
+            font: 2,
+            col: sub,
+            align: DT_LEFT | DT_VCENTER,
+        });
+        texts.push(Text {
+            s: right,
+            r: l.time_r,
+            font: 2,
+            col: sub,
+            align: DT_RIGHT | DT_VCENTER,
+        });
+    }
+
+    fn paint(&self, app: &App, hdc: HDC, dirty: Rect) {
         let theme = app.theme.get();
         let view = app.player.snapshot();
         let query = self.search_text();
         let results_match = query.eq_ignore_ascii_case(&view.search_query);
-        let pos = app.player.position();
+        let engine_pos = app.player.position();
+        let volume = app.player.engine.shared.volume();
         let mut overlay_hasher = std::collections::hash_map::DefaultHasher::new();
         view.searching.hash(&mut overlay_hasher);
         view.search_query.hash(&mut overlay_hasher);
@@ -411,6 +593,7 @@ impl Flyout {
             error.hash(&mut overlay_hasher);
         }
         let overlay_key = overlay_hasher.finish();
+        let overlay_shown = self.overlay_active(&view);
         let mut s = self.st.borrow_mut();
         if s.overlay_key != overlay_key {
             s.overlay_key = overlay_key;
@@ -425,333 +608,342 @@ impl Flyout {
             ((start.elapsed().as_millis() as f32 / 150.0).clamp(0.0, 1.0)).powf(0.72)
         });
         let l = s.layout;
-        if s.surf.as_ref().map_or(true, |x| x.w != l.w || x.h != l.h) {
-            s.surf = Surface::new(l.w, l.h);
-        }
         let dpi = s.dpi;
+        let sc = |v| scale(v, dpi);
+        let now_i = Instant::now();
+        let now = s.t0.elapsed().as_secs_f64();
+
+        // ---- animation state
+        let has_track = view.track.is_some();
+        let status = view.status();
+        let playing = matches!(status, Status::Playing);
         let drag = s.drag;
-        let hover_row = s.hover_row;
         let hover = s.hover;
         let pressed = s.pressed;
-        let repeat_hover = s.repeat_hover;
+        let targets = [
+            (hover == Some(Hit::Prev) && has_track) as u8 as f32,
+            (hover == Some(Hit::Play) && has_track) as u8 as f32,
+            (hover == Some(Hit::Next) && has_track) as u8 as f32,
+            (s.shuffle_hover && has_track) as u8 as f32,
+            (s.repeat_hover && has_track) as u8 as f32,
+            ((s.prog_hover || drag.is_some()) && has_track) as u8 as f32,
+            has_track as u8 as f32,
+        ];
+        let dt = s
+            .last_frame
+            .map_or(0.0, |t| now_i.duration_since(t).as_secs_f32().min(0.05));
+        let first_frame = s.last_frame.is_none();
+        s.last_frame = Some(now_i);
+        let mut moving = false;
+        for i in 0..7 {
+            if first_frame {
+                s.amt[i] = targets[i];
+            } else {
+                let tau = if i == A_EN { 0.14 } else { 0.07 };
+                let mut v = s.amt[i];
+                moving |= approach(&mut v, targets[i], dt, tau);
+                s.amt[i] = v;
+            }
+        }
+        // Artwork cross-fade (cover <-> cover, cover <-> logo).
+        let same_art = match (&s.shown_art, &view.art) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_art && !first_frame {
+            s.prev_art = s.shown_art.take();
+            s.art_fade = Some(now_i);
+        }
+        s.shown_art = view.art.clone();
+        let art_t = match s.art_fade {
+            Some(t) => {
+                let x = t.elapsed().as_secs_f32() / 0.28;
+                if x >= 1.0 {
+                    s.art_fade = None;
+                    s.prev_art = None;
+                    1.0
+                } else {
+                    moving = true;
+                    ease_out(x)
+                }
+            }
+            None => 1.0,
+        };
+        let amt = s.amt;
+        let en = amt[A_EN];
+
+        // ---- position / progress
+        let dur = view.duration;
+        let pos = s.smoother.display(engine_pos, playing, now);
+        let frac = match drag {
+            Some(f) => f,
+            None if dur > 0.0 => (pos / dur).clamp(0.0, 1.0),
+            None => 0.0,
+        };
+        let shown_secs = if drag.is_some() { frac * dur } else { pos };
+
+        if s.surf.as_ref().map_or(true, |x| x.w != l.w || x.h != l.h) {
+            s.surf = Surface::new(l.w, l.h);
+            s.full_dirty = true;
+        }
+        let region = Self::progress_region(&l, dpi);
+        let inside = dirty.x >= region.x
+            && dirty.y >= region.y
+            && dirty.right() <= region.right()
+            && dirty.bottom() <= region.bottom();
+        let partial = !s.full_dirty && inside && !moving && s.overlay_started.is_none();
+
         let repeat_pressed = s.repeat_pressed;
-        let shuffle_hover = s.shuffle_hover;
         let shuffle_pressed = s.shuffle_pressed;
+        let hover_row = s.hover_row;
         let fonts = match &s.fonts {
             Some(f) => (f.title, f.body, f.small),
             None => return,
         };
+        let prev_art = s.prev_art.clone();
         let Some(surf) = s.surf.as_mut() else { return };
-        let sc = |v| scale(v, dpi);
         let mut texts: Vec<Text> = Vec::new();
 
-        {
-            let mut c = Canvas::new(surf.pixels(), l.w, l.h);
-            c.clear(theme.bg());
-            let b = theme.border();
-            c.fill_rect(Rect::new(0, 0, l.w, 1), b);
-            c.fill_rect(Rect::new(0, l.h - 1, l.w, 1), b);
-            c.fill_rect(Rect::new(0, 0, 1, l.h), b);
-            c.fill_rect(Rect::new(l.w - 1, 0, 1, l.h), b);
+        if partial {
+            {
+                let mut c = Canvas::new(surf.pixels(), l.w, l.h);
+                c.fill_rect(region, theme.bg());
+                Self::draw_progress(
+                    &mut c, &mut texts, &theme, &l, dpi, frac, shown_secs, dur, has_track,
+                    amt[A_PROG], en, drag.is_some(),
+                );
+            }
+            unsafe {
+                let _ = GdiFlush();
+            }
+            Self::draw_texts(surf.hdc, fonts, &texts);
+            surf.blit_rect_to(hdc, region);
+        } else {
+            {
+                let mut c = Canvas::new(surf.pixels(), l.w, l.h);
+                c.clear(theme.bg());
+                let b = theme.border();
+                c.fill_rect(Rect::new(0, 0, l.w, 1), b);
+                c.fill_rect(Rect::new(0, l.h - 1, l.w, 1), b);
+                c.fill_rect(Rect::new(0, 0, 1, l.h), b);
+                c.fill_rect(Rect::new(l.w - 1, 0, 1, l.h), b);
 
-            let dur = view.duration;
-            let shown = self.overlay_active(&view);
-            let radius = sc(12) as f32;
+                let radius = sc(12) as f32;
+                let shown = overlay_shown;
 
-            if shown {
-                c.fill_round_rect(l.art, radius, theme.field());
-                if view.searching && results_match {
-                    texts.push(Text {
-                        s: "Searching…".into(),
-                        r: l.art,
-                        font: 1,
-                        col: theme.sub(),
-                        align: DT_CENTER | DT_VCENTER,
-                    });
-                } else if results_match {
-                    if let Some(e) = &view.search_error {
+                if shown {
+                    c.fill_round_rect(l.art, radius, theme.field());
+                    if view.searching && results_match {
                         texts.push(Text {
-                            s: e.clone(),
-                            r: l.art.inflate(-sc(12), -sc(12)),
+                            s: "Searching…".into(),
+                            r: l.art,
                             font: 1,
                             col: theme.sub(),
                             align: DT_CENTER | DT_VCENTER,
                         });
+                    } else if results_match {
+                        if let Some(e) = &view.search_error {
+                            texts.push(Text {
+                                s: e.clone(),
+                                r: l.art.inflate(-sc(12), -sc(12)),
+                                font: 1,
+                                col: theme.sub(),
+                                align: DT_CENTER | DT_VCENTER,
+                            });
+                        }
                     }
-                }
-                let results = if results_match {
-                    &view.results[..]
+                    let results = if results_match { &view.results[..] } else { &[] };
+                    for (i, t) in results.iter().take(l.max_rows()).enumerate() {
+                        let row = l
+                            .result_row(i)
+                            .offset(0, ((1.0 - overlay_progress) * sc(5) as f32) as i32);
+                        if hover_row == Some(i) {
+                            c.fill_round_rect(
+                                row.inflate(-sc(4), -sc(2)),
+                                sc(8) as f32,
+                                theme.track().with_alpha(140),
+                            );
+                        }
+                        let th = Rect::new(row.x + sc(8), row.y + (row.h - sc(32)) / 2, sc(32), sc(32));
+                        if let Some(Some(img)) = view.result_art.get(i) {
+                            c.draw_image(img, th, sc(6) as f32);
+                        } else {
+                            icons::logo(&mut c, th, theme.accent_ui());
+                        }
+                        let tx = row.x + sc(50);
+                        let tw = row.w - sc(58);
+                        texts.push(Text {
+                            s: t.title.clone(),
+                            r: Rect::new(tx, row.y + sc(5), tw, sc(21)),
+                            font: 1,
+                            col: theme.sub().mix(theme.fg(), overlay_progress),
+                            align: DT_LEFT | DT_VCENTER,
+                        });
+                        texts.push(Text {
+                            s: t.artist.clone(),
+                            r: Rect::new(tx, row.y + sc(26), tw, sc(18)),
+                            font: 2,
+                            col: theme.sub().mix(theme.fg(), overlay_progress * 0.75),
+                            align: DT_LEFT | DT_VCENTER,
+                        });
+                    }
                 } else {
-                    &[]
-                };
-                for (i, t) in results.iter().take(l.max_rows()).enumerate() {
-                    let row = l
-                        .result_row(i)
-                        .offset(0, ((1.0 - overlay_progress) * sc(5) as f32) as i32);
-                    if hover_row == Some(i) {
-                        c.fill_round_rect(
-                            row.inflate(-sc(4), -sc(2)),
-                            sc(8) as f32,
-                            theme.track().with_alpha(140),
-                        );
-                    }
-                    let th = Rect::new(row.x + sc(8), row.y + (row.h - sc(32)) / 2, sc(32), sc(32));
-                    if let Some(Some(img)) = view.result_art.get(i) {
-                        c.draw_image(img, th, sc(6) as f32);
+                    // Cover art, or the Melora logo when nothing is loaded.
+                    let draw_art = |c: &mut Canvas, a: &Option<Arc<Image>>, alpha: f32| match a {
+                        Some(img) => c.draw_image_alpha(img, l.art, radius, alpha),
+                        None => icons::logo_alpha(c, l.art, alpha),
+                    };
+                    if art_t < 1.0 {
+                        draw_art(&mut c, &prev_art, 1.0);
+                        draw_art(&mut c, &view.art, art_t);
                     } else {
-                        c.fill_round_rect(
-                            th,
-                            sc(6) as f32,
-                            theme.accent.mix(Color::rgb(0, 0, 0), 0.25),
-                        );
-                        icons::note(&mut c, th, Color::rgb(255, 255, 255));
-                    }
-                    let tx = row.x + sc(50);
-                    let tw = row.w - sc(58);
-                    texts.push(Text {
-                        s: t.title.clone(),
-                        r: Rect::new(tx, row.y + sc(5), tw, sc(21)),
-                        font: 1,
-                        col: theme.sub().mix(theme.fg(), overlay_progress),
-                        align: DT_LEFT | DT_VCENTER,
-                    });
-                    texts.push(Text {
-                        s: t.artist.clone(),
-                        r: Rect::new(tx, row.y + sc(26), tw, sc(18)),
-                        font: 2,
-                        col: theme.sub().mix(theme.fg(), overlay_progress * 0.75),
-                        align: DT_LEFT | DT_VCENTER,
-                    });
-                }
-            } else {
-                match &view.art {
-                    Some(img) => c.draw_image(img, l.art, radius),
-                    None => {
-                        c.fill_round_rect(l.art, radius, theme.field());
-                        icons::logo(&mut c, l.art.inflate(-sc(78), -sc(78)), theme.accent_ui());
+                        draw_art(&mut c, &view.art, 1.0);
                     }
                 }
-            }
 
-            // Title / artist / status.
-            let (title, sub, sub_col) = match (&view.track, view.status()) {
-                (_, Status::Error(e)) => (
-                    view.track
-                        .as_ref()
-                        .map_or("Melora".to_owned(), |t| t.title.clone()),
-                    e,
-                    Color::rgb(235, 90, 90),
-                ),
-                (Some(t), Status::Loading) => (t.title.clone(), "Loading…".to_owned(), theme.sub()),
-                (Some(t), _) => (t.title.clone(), t.artist.clone(), theme.sub()),
-                (None, _) => (
-                    "Melora".to_owned(),
-                    "Search for a song below".to_owned(),
-                    theme.sub(),
-                ),
-            };
-            texts.push(Text {
-                s: title,
-                r: l.title,
-                font: 0,
-                col: theme.fg(),
-                align: DT_LEFT | DT_VCENTER,
-            });
-            texts.push(Text {
-                s: sub,
-                r: l.artist,
-                font: 2,
-                col: sub_col,
-                align: DT_LEFT | DT_VCENTER,
-            });
+                // Title / artist / status.
+                let (title, sub, sub_col) = match (&view.track, &status) {
+                    (_, Status::Error(e)) => (
+                        view.track
+                            .as_ref()
+                            .map_or("Melora".to_owned(), |t| t.title.clone()),
+                        e.clone(),
+                        Color::rgb(235, 90, 90),
+                    ),
+                    (Some(t), Status::Loading) => (t.title.clone(), "Loading…".to_owned(), theme.sub()),
+                    (Some(t), _) => (t.title.clone(), t.artist.clone(), theme.sub()),
+                    (None, _) => (
+                        "Melora".to_owned(),
+                        "Search for a song below".to_owned(),
+                        theme.sub(),
+                    ),
+                };
+                texts.push(Text {
+                    s: title,
+                    r: l.title,
+                    font: 0,
+                    col: theme.fg(),
+                    align: DT_LEFT | DT_VCENTER,
+                });
+                texts.push(Text {
+                    s: sub,
+                    r: l.artist,
+                    font: 2,
+                    col: sub_col,
+                    align: DT_LEFT | DT_VCENTER,
+                });
 
-            // Progress.
-            let frac = match drag {
-                Some(f) => f,
-                None if dur > 0.0 => (pos / dur).clamp(0.0, 1.0),
-                None => 0.0,
-            };
-            let p = l.progress;
-            c.fill_round_rect(p, p.h as f32 / 2.0, theme.track());
-            let fw = (p.w as f64 * frac) as i32;
-            if fw > 0 {
-                c.fill_round_rect(
-                    Rect::new(p.x, p.y, fw.max(p.h), p.h),
-                    p.h as f32 / 2.0,
-                    theme.accent_ui(),
+                Self::draw_progress(
+                    &mut c, &mut texts, &theme, &l, dpi, frac, shown_secs, dur, has_track,
+                    amt[A_PROG], en, drag.is_some(),
                 );
-            }
-            if drag.is_some() {
+
+                // Transport. Greyed out (and inert) until something is loaded.
+                let ink = theme.fg().with_alpha(lerp(85.0, 255.0, en) as u8);
+                let circle = |c: &mut Canvas, r: Rect, col: Color| {
+                    c.fill_circle(
+                        r.x as f32 + r.w as f32 / 2.0,
+                        r.y as f32 + r.h as f32 / 2.0,
+                        r.w as f32 / 2.0,
+                        col,
+                    )
+                };
+                let fade = |col: Color, a: f32| col.with_alpha((col.a as f32 * a) as u8);
+                for (r, hit, i) in [(l.prev, Hit::Prev, A_PREV), (l.next, Hit::Next, A_NEXT)] {
+                    if pressed == Some(hit) && has_track {
+                        circle(&mut c, r, theme.pressed());
+                    } else if amt[i] > 0.01 {
+                        circle(&mut c, r, fade(theme.hover(), amt[i]));
+                    }
+                }
+                icons::prev(&mut c, l.prev, ink);
+                icons::next(&mut c, l.next, ink);
+                for (r, active, i, down) in [
+                    (l.shuffle, view.shuffle, A_SHUF, shuffle_pressed),
+                    (l.repeat, view.repeat, A_REP, repeat_pressed),
+                ] {
+                    if down {
+                        circle(&mut c, r, theme.pressed());
+                    } else if active && has_track {
+                        circle(&mut c, r, theme.accent_ui().with_alpha(48));
+                    } else if amt[i] > 0.01 {
+                        circle(&mut c, r, fade(theme.hover(), amt[i]));
+                    }
+                }
+                let on = theme.accent_ui();
+                icons::shuffle(&mut c, l.shuffle, if view.shuffle && has_track { on } else { ink });
+                icons::repeat(&mut c, l.repeat, if view.repeat && has_track { on } else { ink });
+
+                let r = l.play;
+                let base = theme.track().mix(theme.accent_ui(), en);
+                let play_color = if pressed == Some(Hit::Play) && has_track {
+                    base.mix(theme.fg(), 0.18)
+                } else {
+                    base.mix(theme.fg(), 0.1 * amt[A_PLAY])
+                };
+                let grow = if pressed == Some(Hit::Play) && has_track { 0.94 } else { 1.0 + 0.03 * amt[A_PLAY] };
                 c.fill_circle(
-                    (p.x + fw) as f32,
-                    p.y as f32 + p.h as f32 / 2.0,
-                    sc(6) as f32,
+                    r.x as f32 + r.w as f32 / 2.0,
+                    r.y as f32 + r.h as f32 / 2.0,
+                    r.w as f32 / 2.0 * grow,
+                    play_color,
+                );
+                let glyph = Color::rgb(255, 255, 255).with_alpha(lerp(150.0, 255.0, en) as u8);
+                match status {
+                    Status::Playing | Status::Loading => icons::pause(&mut c, r, glyph),
+                    _ => icons::play(&mut c, r, glyph),
+                }
+
+                // Search field backdrop (the EDIT sits on top).
+                c.fill_round_rect(l.search, l.search.h as f32 / 2.0, theme.field());
+
+                // Volume: speaker glyph (click to mute) + slider.
+                icons::volume(
+                    &mut c,
+                    Rect::new(l.volume.x - sc(26), l.volume.y - sc(3), sc(20), sc(20)),
+                    volume,
+                    theme.sub(),
+                );
+                c.fill_round_rect(
+                    Rect::new(l.volume.x, l.volume.y + sc(6), l.volume.w, sc(3)),
+                    sc(2) as f32,
+                    theme.track(),
+                );
+                let fill = l.volume.w as f32 * volume;
+                if fill > 0.5 {
+                    c.fill_round_rect_f(
+                        l.volume.x as f32,
+                        (l.volume.y + sc(6)) as f32,
+                        fill,
+                        sc(3) as f32,
+                        sc(2) as f32,
+                        theme.accent_ui(),
+                    );
+                }
+                c.fill_circle(
+                    l.volume.x as f32 + fill,
+                    (l.volume.y + sc(7)) as f32 + 0.5,
+                    sc(5) as f32,
                     theme.fg(),
                 );
             }
-            let shown_secs = (frac * dur).round().max(0.0) as u32;
-            let left = if dur > 0.0 || view.track.is_some() {
-                format_clock(if drag.is_some() {
-                    shown_secs
-                } else {
-                    pos.max(0.0) as u32
-                })
-            } else {
-                "0:00".into()
-            };
-            let right = if dur > 0.0 {
-                format_clock(dur as u32)
-            } else {
-                "-:--".into()
-            };
-            texts.push(Text {
-                s: left,
-                r: l.time_l,
-                font: 2,
-                col: theme.sub(),
-                align: DT_LEFT | DT_VCENTER,
-            });
-            texts.push(Text {
-                s: right,
-                r: l.time_r,
-                font: 2,
-                col: theme.sub(),
-                align: DT_RIGHT | DT_VCENTER,
-            });
-
-            // Transport.
-            let ink = theme.fg();
-            for (r, hit) in [(l.prev, Hit::Prev), (l.next, Hit::Next)] {
-                let bg = if pressed == Some(hit) {
-                    Some(theme.pressed())
-                } else if hover == Some(hit) {
-                    Some(theme.hover())
-                } else {
-                    None
-                };
-                if let Some(bg) = bg {
-                    c.fill_circle(
-                        r.x as f32 + r.w as f32 / 2.0,
-                        r.y as f32 + r.h as f32 / 2.0,
-                        r.w as f32 / 2.0,
-                        bg,
-                    );
-                }
+            unsafe {
+                let _ = GdiFlush();
             }
-            icons::prev(&mut c, l.prev, ink);
-            icons::next(&mut c, l.next, ink);
-            for (r, active, hover, pressed) in [
-                (l.shuffle, view.shuffle, shuffle_hover, shuffle_pressed),
-                (l.repeat, view.repeat, repeat_hover, repeat_pressed),
-            ] {
-                if active || hover || pressed {
-                    c.fill_circle(
-                        r.x as f32 + r.w as f32 / 2.0,
-                        r.y as f32 + r.h as f32 / 2.0,
-                        r.w as f32 / 2.0,
-                        if pressed {
-                            theme.pressed()
-                        } else if active {
-                            theme.accent_ui().with_alpha(48)
-                        } else {
-                            theme.hover()
-                        },
-                    );
-                }
-            }
-            icons::shuffle(
-                &mut c,
-                l.shuffle,
-                if view.shuffle { theme.accent_ui() } else { ink },
-            );
-            icons::repeat(
-                &mut c,
-                l.repeat,
-                if view.repeat { theme.accent_ui() } else { ink },
-            );
-            let r = l.play;
-            let play_color = if pressed == Some(Hit::Play) {
-                theme.accent_ui().mix(theme.fg(), 0.18)
-            } else if hover == Some(Hit::Play) {
-                theme.accent_ui().mix(theme.fg(), 0.1)
-            } else {
-                theme.accent_ui()
-            };
-            c.fill_circle(
-                r.x as f32 + r.w as f32 / 2.0,
-                r.y as f32 + r.h as f32 / 2.0,
-                r.w as f32 / 2.0,
-                play_color,
-            );
-            match view.status() {
-                Status::Playing | Status::Loading => {
-                    icons::pause(&mut c, r, Color::rgb(255, 255, 255))
-                }
-                _ => icons::play(&mut c, r, Color::rgb(255, 255, 255)),
-            }
-
-            // Search field backdrop (the EDIT sits on top).
-            c.fill_round_rect(l.search, l.search.h as f32 / 2.0, theme.field());
-
-            // A compact volume slider keeps the secondary control out of the transport row.
-            let volume = app.player.engine.shared.volume();
-            icons::speaker(
-                &mut c,
-                Rect::new(l.volume.x - sc(21), l.volume.y, sc(16), sc(16)),
-                volume <= 0.001,
-                theme.sub(),
-            );
-            c.fill_round_rect(
-                Rect::new(l.volume.x, l.volume.y + sc(6), l.volume.w, sc(3)),
-                sc(2) as f32,
-                theme.track(),
-            );
-            let fill = (l.volume.w as f32 * volume) as i32;
-            if fill > 0 {
-                c.fill_round_rect(
-                    Rect::new(l.volume.x, l.volume.y + sc(6), fill, sc(3)),
-                    sc(2) as f32,
-                    theme.accent_ui(),
-                );
-            }
-            c.fill_circle(
-                (l.volume.x + fill) as f32,
-                (l.volume.y + sc(7)) as f32,
-                sc(5) as f32,
-                theme.fg(),
-            );
+            Self::draw_texts(surf.hdc, fonts, &texts);
+            surf.blit_to(hdc);
         }
-
+        s.full_dirty = false;
+        let keep_ticking = moving;
+        drop(s);
         unsafe {
-            let _ = GdiFlush();
-            SetBkMode(surf.hdc, TRANSPARENT);
-            for t in &texts {
-                let f = match t.font {
-                    0 => fonts.0,
-                    1 => fonts.1,
-                    _ => fonts.2,
-                };
-                SelectObject(surf.hdc, HGDIOBJ(f.0));
-                SetTextColor(surf.hdc, colorref(t.col));
-                let mut rc = RECT {
-                    left: t.r.x,
-                    top: t.r.y,
-                    right: t.r.right(),
-                    bottom: t.r.bottom(),
-                };
-                let mut buf: Vec<u16> = t.s.encode_utf16().collect();
-                if buf.is_empty() {
-                    continue;
-                }
-                DrawTextW(
-                    surf.hdc,
-                    &mut buf,
-                    &mut rc,
-                    t.align | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
+            if keep_ticking {
+                SetTimer(Some(self.hwnd.get()), TIMER_ANIM, 16, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd.get()), TIMER_ANIM);
             }
         }
-        surf.blit_to(hdc);
     }
 
     fn row_at(&self, app: &App, x: i32, y: i32) -> Option<usize> {
@@ -777,7 +969,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            fly.paint(&app, hdc);
+            let rc = ps.rcPaint;
+            let dirty = Rect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
+            fly.paint(&app, hdc, dirty);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -797,6 +991,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_TIMER => {
             if wparam.0 == TIMER_TICK {
+                fly.invalidate_progress();
+            } else if wparam.0 == TIMER_ANIM {
                 fly.invalidate();
             } else if wparam.0 == TIMER_SEARCH {
                 let _ = KillTimer(Some(hwnd), TIMER_SEARCH);
@@ -804,8 +1000,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             } else if wparam.0 == TIMER_OPEN {
                 let opening = fly.st.borrow().opening.clone();
                 if let Some(a) = opening {
-                    let t = (a.started.elapsed().as_millis() as f32 / 150.0).clamp(0.0, 1.0);
-                    let eased = 1.0 - (1.0 - t).powi(3);
+                    let t = (a.started.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - t).powi(4);
                     let x = a.from.0 + ((a.to.0 - a.from.0) as f32 * eased) as i32;
                     let y = a.from.1 + ((a.to.1 - a.from.1) as f32 * eased) as i32;
                     let l = fly.st.borrow().layout;
@@ -849,7 +1045,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             if dragging {
                 let f = fly.st.borrow().layout.progress_fraction(x);
                 fly.st.borrow_mut().drag = Some(f);
-                fly.invalidate();
+                fly.invalidate_progress();
             } else if volume_drag {
                 let l = fly.st.borrow().layout;
                 let f = ((x - l.volume.x) as f32 / l.volume.w.max(1) as f32).clamp(0.0, 1.0);
@@ -875,10 +1071,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     s.tracking = true;
                     let repeat_hover = s.layout.repeat.contains(x, y);
                     let shuffle_hover = s.layout.shuffle.contains(x, y);
-                    let c = s.hover_row != row
+                    let prog_hover = s.layout.progress.inflate(0, scale(10, s.dpi)).contains(x, y);
+                    let c = s.prog_hover != prog_hover
+                        || s.hover_row != row
                         || s.hover != hit
                         || s.repeat_hover != repeat_hover
                         || s.shuffle_hover != shuffle_hover;
+                    s.prog_hover = prog_hover;
                     s.hover_row = row;
                     s.hover = hit;
                     s.repeat_hover = repeat_hover;
@@ -907,6 +1106,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             state.hover_row = None;
             state.repeat_hover = false;
             state.shuffle_hover = false;
+            state.prog_hover = false;
             drop(state);
             fly.invalidate();
             LRESULT(0)
@@ -916,6 +1116,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let l = fly.st.borrow().layout;
             let dpi = fly.st.borrow().dpi;
             let overlay = fly.overlay(&app);
+            let has_track = app.player.snapshot().track.is_some();
             if overlay {
                 if let Some(i) = fly.row_at(&app, x, y) {
                     let view = app.player.snapshot();
@@ -927,11 +1128,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     app.player.send(Cmd::ClearResults);
                 }
             }
-            if l.volume.inflate(0, scale(8, dpi)).contains(x, y) {
+            let speaker = Rect::new(l.volume.x - scale(26, dpi), l.volume.y - scale(4, dpi), scale(24, dpi), scale(22, dpi));
+            if speaker.contains(x, y) {
+                let v = app.player.engine.shared.volume();
+                let mut st = fly.st.borrow_mut();
+                if v > 0.001 {
+                    st.last_vol = v;
+                    drop(st);
+                    app.player.engine.shared.set_volume(0.0);
+                } else {
+                    let back = st.last_vol.max(0.25);
+                    drop(st);
+                    app.player.engine.shared.set_volume(back);
+                }
+            } else if l.volume.inflate(0, scale(8, dpi)).contains(x, y) {
                 fly.st.borrow_mut().volume_drag = true;
                 let f = ((x - l.volume.x) as f32 / l.volume.w.max(1) as f32).clamp(0.0, 1.0);
                 app.player.engine.shared.set_volume(f);
                 let _ = SetCapture(hwnd);
+            } else if !has_track && (l.shuffle.contains(x, y) || l.repeat.contains(x, y) || l.progress.inflate(0, scale(9, dpi)).contains(x, y) || l.prev.contains(x, y) || l.play.contains(x, y) || l.next.contains(x, y)) {
+                // Nothing loaded: transport controls are greyed out and inert.
             } else if l.shuffle.contains(x, y) {
                 fly.st.borrow_mut().shuffle_pressed = true;
                 let _ = SetCapture(hwnd);
@@ -993,7 +1209,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 let _ = ReleaseCapture();
                 let dur = app.player.snapshot().duration;
                 if dur > 0.0 {
-                    app.player.send(Cmd::Seek(f * dur));
+                    fly.commit_seek(&app, f * dur);
                 }
                 fly.invalidate();
             } else {

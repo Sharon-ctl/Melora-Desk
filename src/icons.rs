@@ -8,141 +8,110 @@ fn pt(r: Rect, fx: f32, fy: f32) -> (f32, f32) {
     (r.x as f32 + r.w as f32 * fx, r.y as f32 + r.h as f32 * fy)
 }
 
-fn stroke(c: &mut Canvas, a: (f32, f32), b: (f32, f32), width: f32, col: Color) {
-    let dx = b.0 - a.0;
-    let dy = b.1 - a.1;
-    let len = (dx * dx + dy * dy).sqrt().max(0.01);
-    let (nx, ny) = (-dy / len * width * 0.5, dx / len * width * 0.5);
-    c.fill_polygon(
-        &[
-            (a.0 + nx, a.1 + ny),
-            (b.0 + nx, b.1 + ny),
-            (b.0 - nx, b.1 - ny),
-            (a.0 - nx, a.1 - ny),
-        ],
-        col,
-    );
-    c.fill_circle(a.0, a.1, width * 0.5, col);
-    c.fill_circle(b.0, b.1, width * 0.5, col);
+use std::sync::OnceLock;
+
+use crate::svgpath::Path;
+
+macro_rules! material {
+    ($file:literal) => {
+        include_str!(concat!("../assets/icons/", $file, ".svg"))
+    };
+}
+
+/// Google Material Icons (Rounded, Apache-2.0) - see assets/icons/LICENSE.txt.
+#[derive(Clone, Copy)]
+enum Glyph {
+    Play,
+    Pause,
+    Next,
+    Prev,
+    Shuffle,
+    Repeat,
+    VolUp,
+    VolDown,
+    VolMute,
+    VolOff,
+}
+
+const GLYPH_COUNT: usize = 10;
+
+fn source(g: Glyph) -> &'static str {
+    match g {
+        Glyph::Play => material!("play_arrow"),
+        Glyph::Pause => material!("pause"),
+        Glyph::Next => material!("skip_next"),
+        Glyph::Prev => material!("skip_previous"),
+        Glyph::Shuffle => material!("shuffle"),
+        Glyph::Repeat => material!("repeat"),
+        Glyph::VolUp => material!("volume_up"),
+        Glyph::VolDown => material!("volume_down"),
+        Glyph::VolMute => material!("volume_mute"),
+        Glyph::VolOff => material!("volume_off"),
+    }
+}
+
+fn path_data(svg: &str) -> &str {
+    let a = svg.find(" d=\"").map(|i| i + 4).unwrap_or(0);
+    let b = svg[a..].find('"').map(|i| a + i).unwrap_or(svg.len());
+    &svg[a..b]
+}
+
+fn glyph(g: Glyph) -> &'static Path {
+    static CACHE: OnceLock<Vec<Path>> = OnceLock::new();
+    let all = CACHE.get_or_init(|| {
+        use Glyph::*;
+        [Play, Pause, Next, Prev, Shuffle, Repeat, VolUp, VolDown, VolMute, VolOff]
+            .iter()
+            .map(|&g| Path::parse(path_data(source(g))))
+            .collect()
+    });
+    &all[g as usize]
+}
+
+fn draw(c: &mut Canvas, r: Rect, g: Glyph, col: Color) {
+    glyph(g).fill(c, r, col);
 }
 
 pub fn play(c: &mut Canvas, r: Rect, col: Color) {
-    c.fill_polygon(
-        &[pt(r, 0.32, 0.22), pt(r, 0.32, 0.78), pt(r, 0.78, 0.50)],
-        col,
-    );
+    draw(c, r, Glyph::Play, col);
 }
 
 pub fn pause(c: &mut Canvas, r: Rect, col: Color) {
-    let (w, h) = (r.w as f32, r.h as f32);
-    let (bw, bh) = (w * 0.16, h * 0.52);
-    let y = r.y as f32 + h * 0.24;
-    let rad = bw * 0.25;
-    c.fill_round_rect_f(r.x as f32 + w * 0.31, y, bw, bh, rad, col);
-    c.fill_round_rect_f(r.x as f32 + w * 0.53, y, bw, bh, rad, col);
+    draw(c, r, Glyph::Pause, col);
 }
 
 pub fn next(c: &mut Canvas, r: Rect, col: Color) {
-    c.fill_polygon(
-        &[pt(r, 0.26, 0.28), pt(r, 0.26, 0.72), pt(r, 0.60, 0.50)],
-        col,
-    );
-    let (w, h) = (r.w as f32, r.h as f32);
-    c.fill_round_rect_f(
-        r.x as f32 + w * 0.64,
-        r.y as f32 + h * 0.28,
-        w * 0.09,
-        h * 0.44,
-        w * 0.02,
-        col,
-    );
+    draw(c, r, Glyph::Next, col);
 }
 
 pub fn prev(c: &mut Canvas, r: Rect, col: Color) {
-    c.fill_polygon(
-        &[pt(r, 0.74, 0.28), pt(r, 0.74, 0.72), pt(r, 0.40, 0.50)],
-        col,
-    );
-    let (w, h) = (r.w as f32, r.h as f32);
-    c.fill_round_rect_f(
-        r.x as f32 + w * 0.27,
-        r.y as f32 + h * 0.28,
-        w * 0.09,
-        h * 0.44,
-        w * 0.02,
-        col,
-    );
+    draw(c, r, Glyph::Prev, col);
 }
 
 pub fn shuffle(c: &mut Canvas, r: Rect, col: Color) {
-    let (w, h) = (r.w as f32, r.h as f32);
-    let (x, y) = (r.x as f32, r.y as f32);
-    let t = (w.min(h) * 0.095).max(1.35);
-    let p = |fx, fy| (x + w * fx, y + h * fy);
-    // Two distinct crossing routes with matching forward arrowheads.
-    for (a, b) in [
-        (p(0.17, 0.27), p(0.32, 0.27)),
-        (p(0.32, 0.27), p(0.68, 0.73)),
-        (p(0.68, 0.73), p(0.82, 0.73)),
-        (p(0.17, 0.73), p(0.32, 0.73)),
-        (p(0.32, 0.73), p(0.68, 0.27)),
-        (p(0.68, 0.27), p(0.82, 0.27)),
-    ] {
-        stroke(c, a, b, t, col);
-    }
-    c.fill_polygon(&[p(0.68, 0.14), p(0.86, 0.27), p(0.68, 0.40)], col);
-    c.fill_polygon(&[p(0.68, 0.60), p(0.86, 0.73), p(0.68, 0.86)], col);
+    draw(c, r, Glyph::Shuffle, col);
 }
 
 pub fn repeat(c: &mut Canvas, r: Rect, col: Color) {
-    let (w, h) = (r.w as f32, r.h as f32);
-    let (x, y) = (r.x as f32, r.y as f32);
-    let t = (w.min(h) * 0.10).max(1.4);
-    let p = |fx, fy| (x + w * fx, y + h * fy);
-    // Balanced opposing arrows form a compact, recognizable repeat loop.
-    stroke(c, p(0.28, 0.31), p(0.70, 0.31), t, col);
-    stroke(c, p(0.70, 0.31), p(0.78, 0.40), t, col);
-    stroke(c, p(0.78, 0.40), p(0.78, 0.64), t, col);
-    stroke(c, p(0.72, 0.69), p(0.30, 0.69), t, col);
-    stroke(c, p(0.30, 0.69), p(0.22, 0.60), t, col);
-    stroke(c, p(0.22, 0.60), p(0.22, 0.36), t, col);
-    c.fill_polygon(&[p(0.62, 0.17), p(0.83, 0.31), p(0.62, 0.45)], col);
-    c.fill_polygon(&[p(0.38, 0.55), p(0.17, 0.69), p(0.38, 0.83)], col);
+    draw(c, r, Glyph::Repeat, col);
+}
+
+/// Speaker icon for a 0..=1 volume: off / mute-ish / low / high.
+pub fn volume(c: &mut Canvas, r: Rect, level: f32, col: Color) {
+    let g = if level <= 0.001 {
+        Glyph::VolOff
+    } else if level < 0.2 {
+        Glyph::VolMute
+    } else if level < 0.6 {
+        Glyph::VolDown
+    } else {
+        Glyph::VolUp
+    };
+    draw(c, r, g, col);
 }
 
 pub fn speaker(c: &mut Canvas, r: Rect, muted: bool, col: Color) {
-    let (w, h) = (r.w as f32, r.h as f32);
-    let (x, y) = (r.x as f32, r.y as f32);
-    c.fill_polygon(
-        &[
-            (x + w * 0.13, y + h * 0.40),
-            (x + w * 0.36, y + h * 0.40),
-            (x + w * 0.65, y + h * 0.18),
-            (x + w * 0.65, y + h * 0.82),
-            (x + w * 0.36, y + h * 0.60),
-            (x + w * 0.13, y + h * 0.60),
-        ],
-        col,
-    );
-    let t = (w.min(h) * 0.075).max(1.0);
-    let p = |fx, fy| (x + w * fx, y + h * fy);
-    if muted {
-        stroke(c, p(0.72, 0.34), p(0.91, 0.66), t, col);
-        stroke(c, p(0.91, 0.34), p(0.72, 0.66), t, col);
-    } else {
-        for (a, b) in [
-            (p(0.72, 0.37), p(0.77, 0.43)),
-            (p(0.77, 0.43), p(0.79, 0.50)),
-            (p(0.79, 0.50), p(0.77, 0.57)),
-            (p(0.77, 0.57), p(0.72, 0.63)),
-            (p(0.78, 0.24), p(0.87, 0.34)),
-            (p(0.87, 0.34), p(0.90, 0.50)),
-            (p(0.90, 0.50), p(0.87, 0.66)),
-            (p(0.87, 0.66), p(0.78, 0.76)),
-        ] {
-            stroke(c, a, b, t, col);
-        }
-    }
+    volume(c, r, if muted { 0.0 } else { 1.0 }, col);
 }
 
 /// A music note, used as a placeholder when there is no artwork.
@@ -169,10 +138,56 @@ pub fn note(c: &mut Canvas, r: Rect, col: Color) {
     );
 }
 
-/// Melora mark: a note on the app's rounded accent tile.
-pub fn logo(c: &mut Canvas, r: Rect, accent: Color) {
-    c.fill_round_rect(r, r.w.min(r.h) as f32 * 0.24, accent);
-    note(c, r.inflate(-r.w / 5, -r.h / 5), Color::rgb(255, 255, 255));
+/// The Melora mark, identical to the installed app icon: a pink-to-violet
+/// gradient tile with a white note.
+pub fn logo(c: &mut Canvas, r: Rect, _accent: Color) {
+    logo_alpha(c, r, 1.0);
+}
+
+/// [`logo`] at an overall opacity, for cross-fades.
+pub fn logo_alpha(c: &mut Canvas, r: Rect, alpha: f32) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    let side = r.w.min(r.h);
+    if side <= 0 {
+        return;
+    }
+    let sf = side as f32;
+    let ox = r.x as f32 + (r.w - side) as f32 / 2.0;
+    let oy = r.y as f32 + (r.h - side) as f32 / 2.0;
+    let rad = sf * 0.22;
+    let half = sf / 2.0;
+    let (x0, y0) = (ox.floor() as i32, oy.floor() as i32);
+    for py in y0..=(oy + sf).ceil() as i32 {
+        for px in x0..=(ox + sf).ceil() as i32 {
+            let (fx, fy) = (px as f32 + 0.5 - ox, py as f32 + 0.5 - oy);
+            let (qx, qy) = ((fx - half).abs() - (half - rad), (fy - half).abs() - (half - rad));
+            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let t = ((fx + fy) / (2.0 * sf)).clamp(0.0, 1.0);
+            let col = Color::rgb(
+                (255.0 + (120.0 - 255.0) * t) as u8,
+                (70.0 + (60.0 - 70.0) * t) as u8,
+                (110.0 + (230.0 - 110.0) * t) as u8,
+            );
+            c.plot(px, py, col, cov * alpha);
+        }
+    }
+    let p = |fx: f32, fy: f32| (ox + sf * fx, oy + sf * fy);
+    let white = Color::rgba(255, 255, 255, (alpha * 255.0) as u8);
+    // Note head: an ellipse, as in the app icon.
+    let (cx, cy, rx, ry) = (0.39, 0.69, 0.11, 0.09);
+    let head: Vec<(f32, f32)> = (0..40)
+        .map(|i| {
+            let a = i as f32 / 40.0 * std::f32::consts::TAU;
+            p(cx + rx * a.cos(), cy + ry * a.sin())
+        })
+        .collect();
+    c.fill_polygon(&head, white);
+    c.fill_polygon(&[p(0.45, 0.24), p(0.51, 0.24), p(0.51, 0.70), p(0.45, 0.70)], white);
+    c.fill_polygon(&[p(0.45, 0.24), p(0.72, 0.34), p(0.72, 0.46), p(0.45, 0.36)], white);
 }
 
 #[cfg(test)]
@@ -194,8 +209,42 @@ mod tests {
             painted(next),
             painted(prev),
             painted(note),
+            painted(shuffle),
+            painted(repeat),
         ] {
-            assert!(n > 60 && n < 1200, "painted {n} px");
+            assert!(n > 40 && n < 1300, "painted {n} px");
         }
+    }
+}
+
+#[cfg(test)]
+mod preview {
+    use super::*;
+
+    /// `cargo test --lib icons::preview -- --ignored` writes target/icons.ppm
+    #[test]
+    #[ignore]
+    fn sheet() {
+        let (w, h) = (640i32, 220i32);
+        let mut b = vec![0xFF20_2022u32; (w * h) as usize];
+        let mut c = Canvas::new(&mut b, w, h);
+        let ink = Color::rgb(255, 255, 255);
+        let fns: [fn(&mut Canvas, Rect, Color); 6] = [prev, play, pause, next, shuffle, repeat];
+        for (i, f) in fns.iter().enumerate() {
+            f(&mut c, Rect::new(10 + i as i32 * 100, 10, 90, 90), ink);
+        }
+        for (i, v) in [0.0, 0.1, 0.4, 0.9].iter().enumerate() {
+            volume(&mut c, Rect::new(10 + i as i32 * 100, 110, 48, 48), *v, ink);
+        }
+        for (i, s) in [96, 48, 32, 20].iter().enumerate() {
+            let x = 420 + [0, 100, 150, 190][i];
+            logo(&mut c, Rect::new(x, 110, *s, *s), ink);
+            play(&mut c, Rect::new(x, 10, *s / 2 + 8, *s / 2 + 8), ink);
+        }
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for p in &b {
+            out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+        }
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/target/icons.ppm"), out).unwrap();
     }
 }

@@ -161,10 +161,11 @@ impl Bar {
                     }
                     let _ = SetWindowPos(
                         hwnd,
-                        // Keep the player immediately above its taskbar owner.
-                        // HWND_TOP can place it behind Explorer on a fresh logon
-                        // until Explorer next refreshes its own z-order.
-                        Some(t.hwnd),
+                        // Raise within its current z-order band. The taskbar is
+                        // the owner, so Windows keeps this popup above it.
+                        // Inserting after the owner would put the player under
+                        // Explorer's taskbar and block all interaction.
+                        Some(HWND_TOP),
                         0,
                         0,
                         0,

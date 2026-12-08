@@ -39,6 +39,9 @@ pub struct View {
     pub duration: f64,
     pub results: Vec<Track>,
     pub result_art: Vec<Option<Arc<Image>>>,
+    /// Playback order, including the current item at `queue_index`.
+    pub queue: Vec<Track>,
+    pub queue_index: usize,
     pub repeat: bool,
     pub shuffle: bool,
     pub searching: bool,
@@ -60,6 +63,11 @@ pub enum Cmd {
     Search(String),
     PlayTrack(Track),
     PlayResult(usize),
+    QueueAdd(Track),
+    QueuePlayNext(Track),
+    QueueRemove(usize),
+    QueueMove { from: usize, to: usize },
+    QueuePlay(usize),
     ClearResults,
     Toggle,
     Next,
@@ -388,6 +396,16 @@ impl Worker {
                 // autocomplete never waits behind playback network work.
                 Cmd::Search(_) | Cmd::ClearResults => {}
                 Cmd::PlayTrack(t) => self.start_queue(t),
+                Cmd::QueueAdd(t) => self.enqueue(t, false),
+                Cmd::QueuePlayNext(t) => self.enqueue(t, true),
+                Cmd::QueueRemove(index) => self.remove_from_queue(index),
+                Cmd::QueueMove { from, to } => self.move_queue_item(from, to),
+                Cmd::QueuePlay(index) => {
+                    if index < self.queue.len() {
+                        self.idx = index;
+                        self.play_current(None);
+                    }
+                }
                 Cmd::PlayResult(i) => {
                     let t = self.view.lock().unwrap().results.get(i).cloned();
                     if let Some(t) = t {
@@ -451,6 +469,8 @@ impl Worker {
             v.art = None;
             v.art_accent = None;
             v.buffering = false;
+            v.queue.clear();
+            v.queue_index = 0;
         });
     }
 
@@ -458,6 +478,48 @@ impl Worker {
         self.queue = vec![t];
         self.idx = 0;
         self.play_current(None);
+    }
+
+    fn enqueue(&mut self, track: Track, play_next: bool) {
+        if self.queue.is_empty() {
+            self.start_queue(track);
+            return;
+        }
+        if play_next {
+            self.queue.insert((self.idx + 1).min(self.queue.len()), track);
+        } else {
+            self.queue.push(track);
+        }
+        self.publish_queue();
+    }
+
+    fn remove_from_queue(&mut self, index: usize) {
+        if index <= self.idx || index >= self.queue.len() {
+            return;
+        }
+        self.queue.remove(index);
+        self.publish_queue();
+    }
+
+    fn move_queue_item(&mut self, from: usize, to: usize) {
+        if from <= self.idx
+            || to <= self.idx
+            || from >= self.queue.len()
+            || to >= self.queue.len()
+            || from == to
+        {
+            return;
+        }
+        let track = self.queue.remove(from);
+        self.queue.insert(to, track);
+        self.publish_queue();
+    }
+
+    fn publish_queue(&self) {
+        self.update(|v| {
+            v.queue.clone_from(&self.queue);
+            v.queue_index = self.idx;
+        });
     }
 
     fn toggle(&mut self) {
@@ -525,12 +587,16 @@ impl Worker {
         let Some(cur) = self.queue.get(self.idx).cloned() else {
             return;
         };
+        let old_len = self.queue.len();
         if let Ok(more) = self.client.up_next(&cur.id) {
             for t in more {
                 if !self.queue.iter().any(|q| q.id == t.id) {
                     self.queue.push(t);
                 }
             }
+        }
+        if self.queue.len() != old_len {
+            self.publish_queue();
         }
     }
 
@@ -565,6 +631,8 @@ impl Worker {
                 v.art = None;
                 v.art_accent = None;
             }
+            v.queue.clone_from(&self.queue);
+            v.queue_index = self.idx;
         });
         if resume_at.is_none() {
             self.fetch_art(&track);
@@ -894,6 +962,25 @@ mod tests {
         });
         assert!(notifies.load(Ordering::SeqCst) > 4);
 
+        let queued = |id: &str, title: &str| Track {
+            id: id.into(),
+            title: title.into(),
+            artist: "Artist".into(),
+            ..Track::default()
+        };
+        p.send(Cmd::QueuePlayNext(queued("DDDDDDDDDDD", "Four")));
+        p.send(Cmd::QueueAdd(queued("EEEEEEEEEEE", "Five")));
+        wait_for(&p, "manual queue additions", |v| v.queue.len() == 4);
+        assert_eq!(p.snapshot().queue_index, 1);
+        p.send(Cmd::QueueMove { from: 3, to: 2 });
+        wait_for(&p, "queue reorder", |v| {
+            v.queue.get(2).map(|t| t.id.as_str()) == Some("EEEEEEEEEEE")
+        });
+        p.send(Cmd::QueueRemove(2));
+        wait_for(&p, "queue removal", |v| {
+            v.queue.len() == 3 && v.queue.get(2).map(|t| t.id.as_str()) == Some("DDDDDDDDDDD")
+        });
+
         // Pause / resume.
         p.send(Cmd::Toggle);
         wait_for(&p, "paused", |v| v.status() == Status::Paused);
@@ -918,6 +1005,7 @@ mod tests {
         wait_for(&p, "reset", |v| v.status() == Status::Idle && v.track.is_none());
         let v = p.snapshot();
         assert!(v.art.is_none() && v.duration == 0.0);
+        assert!(v.queue.is_empty());
         assert!(!p.engine.shared.is_playing());
         p.shutdown();
     }

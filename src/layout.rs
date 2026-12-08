@@ -209,6 +209,7 @@ pub struct FlyoutLayout {
     pub next: Rect,
     pub shuffle: Rect,
     pub search: Rect,
+    pub queue_button: Rect,
     pub update: Rect,
     pub update_button: Rect,
     pub volume: Rect,
@@ -241,6 +242,7 @@ pub fn flyout_layout(dpi: u32, update_available: bool) -> FlyoutLayout {
     let repeat = Rect::new(next.right() + gap, by, btn, btn);
     let volume = Rect::new(pad + s(25), controls_y + s(4), s(80), s(16));
     let search = Rect::new(pad, controls_y + s(38), art_sz, s(32));
+    let queue_button = Rect::new(search.right() - s(72), search.y + s(4), s(66), s(24));
     let update = Rect::new(pad, search.bottom() + s(8), art_sz, s(42));
     let update_button = Rect::new(w - pad - s(74), update.y + s(7), s(66), s(28));
     let h = if update_available {
@@ -262,6 +264,7 @@ pub fn flyout_layout(dpi: u32, update_available: bool) -> FlyoutLayout {
         next,
         shuffle,
         search,
+        queue_button,
         update,
         update_button,
         volume,
@@ -283,6 +286,27 @@ impl FlyoutLayout {
 
     pub fn max_rows(&self) -> usize {
         ((self.title.bottom() + self.artist.h - self.art.y) / self.row_h).max(1) as usize
+    }
+
+    pub fn queue_row(&self, visible_index: usize) -> Rect {
+        Rect::new(
+            self.art.x + self.row_h / 8,
+            self.art.y + self.row_h + self.row_h * visible_index as i32,
+            self.art.w - self.row_h / 4,
+            self.row_h,
+        )
+    }
+
+    pub fn queue_action(&self, visible_index: usize, action: usize) -> Rect {
+        let row = self.queue_row(visible_index);
+        let side = row.h * 5 / 12;
+        let gap = row.h / 24;
+        let x = row.right() - side - gap - action as i32 * (side + gap);
+        Rect::new(x, row.y + (row.h - side) / 2, side, side)
+    }
+
+    pub fn max_queue_rows(&self) -> usize {
+        ((self.art.h - self.row_h) / self.row_h).max(1) as usize
     }
 
     /// Fraction 0..=1 along the progress bar for a mouse x.
@@ -445,6 +469,16 @@ mod tests {
             assert!(l.progress.bottom() <= l.time_l.y);
             assert!(l.play.bottom() < l.search.y);
             assert!(l.max_rows() >= 4);
+            assert!(l.search.contains(l.queue_button.x, l.queue_button.y));
+            assert!(l.search.contains(l.queue_button.right() - 1, l.queue_button.bottom() - 1));
+            for i in 0..l.max_queue_rows() {
+                let row = l.queue_row(i);
+                assert!(l.art.contains(row.x, row.y));
+                assert!(l.art.contains(row.right() - 1, row.bottom() - 1));
+                for action in 0..3 {
+                    assert!(row.contains(l.queue_action(i, action).x, l.queue_action(i, action).y));
+                }
+            }
             assert_eq!(l.progress_fraction(l.progress.x - 10), 0.0);
             assert_eq!(l.progress_fraction(l.progress.right() + 10), 1.0);
         }

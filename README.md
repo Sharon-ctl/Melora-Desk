@@ -6,6 +6,7 @@ Melora is a lightweight Windows music player that lives on the taskbar. It searc
 
 - Compact taskbar player with artwork, previous, play/pause, and next controls.
 - Expandable player with full song search, artwork, progress and seeking.
+- Queue panel to view upcoming tracks, play one immediately, reorder or remove it, and add search results to the queue.
 - Shuffle, repeat, and volume controls.
 - Artwork-based accent colors, smooth transitions, and a Melora logo when no song is playing.
 - The idle interface uses Melora's bright pink icon accent; the settings dashboard and expanded player are 80% opaque.
@@ -19,9 +20,9 @@ Melora is a lightweight Windows music player that lives on the taskbar. It searc
 
 ## Install and use
 
-Download [Melora Setup](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.4/Melora-Setup-v0.5.4.exe) or the [portable app](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.4/Melora.exe). Setup requires administrator approval and includes the Microsoft Visual C++ runtimes for both x86 and x64. Launch at sign-in is selected by default and can be changed in the settings dashboard.
+Download [the latest Melora Setup](https://github.com/Sharon-ctl/Melora-Desk/releases/latest) or the [latest portable app](https://github.com/Sharon-ctl/Melora-Desk/releases/latest/download/Melora.exe). Setup requires administrator approval and includes the Microsoft Visual C++ runtimes for both x86 and x64. Launch at sign-in is selected by default and can be changed in the settings dashboard.
 
-Click the taskbar player to open the full player. Type a song or artist to search; matching tracks and artwork appear as you type. Select a result to start playback. Right-click the taskbar player and choose **Settings** to manage preferences, or use **Quit Melora** to exit.
+Click the taskbar player to open the full player. Type a song or artist to search; matching tracks and artwork appear as you type. Select a result to start playback, or right-click a result to play it next or add it to the queue. Click **Queue** to view and manage upcoming tracks. Right-click the taskbar player and choose **Settings** to manage preferences, or use **Quit Melora** to exit.
 
 ## How it works
 

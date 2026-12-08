@@ -603,7 +603,9 @@ fn pre_translate(app: &App, msg: &MSG) -> bool {
         return true;
     }
     if key == VK_ESCAPE.0 {
-        if app.flyout.overlay(app) {
+        if app.flyout.close_queue() {
+            return true;
+        } else if app.flyout.overlay(app) {
             app.player.send(Cmd::ClearResults);
             app.flyout.clear_search_box();
         } else {

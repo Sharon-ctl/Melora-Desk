@@ -56,6 +56,9 @@ struct FlyState {
     brush: HBRUSH,
     drag: Option<f64>,
     hover_row: Option<usize>,
+    queue_open: bool,
+    queue_scroll: usize,
+    hover_queue_row: Option<usize>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     tracking: bool,
@@ -144,6 +147,9 @@ impl Flyout {
                 brush: HBRUSH::default(),
                 drag: None,
                 hover_row: None,
+                queue_open: false,
+                queue_scroll: 0,
+                hover_queue_row: None,
                 hover: None,
                 pressed: None,
                 tracking: false,
@@ -276,7 +282,7 @@ impl Flyout {
                 None,
                 l.search.x + scale(14, dpi),
                 l.search.y + (l.search.h - eh) / 2,
-                l.search.w - scale(28, dpi),
+                (l.queue_button.x - scale(8, dpi) - (l.search.x + scale(14, dpi))).max(scale(40, dpi)),
                 eh,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
@@ -470,6 +476,18 @@ impl Flyout {
             .to_owned()
     }
 
+    pub fn close_queue(&self) -> bool {
+        let mut state = self.st.borrow_mut();
+        if !state.queue_open {
+            return false;
+        }
+        state.queue_open = false;
+        state.queue_scroll = 0;
+        drop(state);
+        self.invalidate();
+        true
+    }
+
     fn overlay_active(&self, v: &View) -> bool {
         let query = self.search_text();
         let results_match = query.eq_ignore_ascii_case(&v.search_query);
@@ -616,6 +634,8 @@ impl Flyout {
         let l = s.layout;
         let dpi = s.dpi;
         let sc = |v| scale(v, dpi);
+        let upcoming_count = view.queue.len().saturating_sub(view.queue_index + 1);
+        s.queue_scroll = s.queue_scroll.min(upcoming_count.saturating_sub(l.max_queue_rows()));
         let now_i = Instant::now();
         let now = s.t0.elapsed().as_secs_f64();
 
@@ -626,6 +646,9 @@ impl Flyout {
         let drag = s.drag;
         let hover = s.hover;
         let pressed = s.pressed;
+        let queue_open = s.queue_open;
+        let queue_scroll = s.queue_scroll;
+        let hover_queue_row = s.hover_queue_row;
         let targets = [
             (hover == Some(Hit::Prev) && has_track) as u8 as f32,
             (hover == Some(Hit::Play) && has_track) as u8 as f32,
@@ -678,6 +701,7 @@ impl Flyout {
         };
         let amt = s.amt;
         let en = amt[A_EN];
+        let queue_shown = queue_open && !overlay_shown;
 
         // ---- position / progress
         let dur = view.duration;
@@ -794,6 +818,83 @@ impl Flyout {
                             align: DT_LEFT | DT_VCENTER,
                         });
                     }
+                } else if queue_shown {
+                    // Queue has its own rounded container inside the flyout.
+                    c.fill_round_rect(l.art, radius, theme.field());
+                    let upcoming = view.queue.len().saturating_sub(view.queue_index + 1);
+                    texts.push(Text {
+                        s: "Up next".into(),
+                        r: Rect::new(l.art.x + sc(10), l.art.y + sc(2), sc(140), sc(21)),
+                        font: 1,
+                        col: theme.fg(),
+                        align: DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    });
+                    texts.push(Text {
+                        s: format!("{upcoming} tracks"),
+                        r: Rect::new(l.art.right() - sc(100), l.art.y + sc(2), sc(88), sc(21)),
+                        font: 2,
+                        col: theme.sub(),
+                        align: DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                    });
+                    let current = view.track.as_ref().map_or_else(
+                        || "Nothing is playing".to_owned(),
+                        |track| format!("Now playing · {}", track.title),
+                    );
+                    texts.push(Text {
+                        s: current,
+                        r: Rect::new(l.art.x + sc(10), l.art.y + sc(23), l.art.w - sc(20), sc(22)),
+                        font: 2,
+                        col: theme.sub(),
+                        align: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    });
+                    let end = (queue_scroll + l.max_queue_rows()).min(upcoming);
+                    for relative in queue_scroll..end {
+                        let visible = relative - queue_scroll;
+                        let row = l.queue_row(visible);
+                        let queue_pos = view.queue_index + 1 + relative;
+                        if hover_queue_row == Some(visible) {
+                            c.fill_round_rect(row.inflate(-sc(1), -sc(2)), sc(7) as f32, theme.track());
+                        }
+                        let track = &view.queue[queue_pos];
+                        texts.push(Text {
+                            s: track.title.clone(),
+                            r: Rect::new(row.x + sc(5), row.y + sc(3), row.w - sc(78), sc(21)),
+                            font: 2,
+                            col: theme.fg(),
+                            align: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        });
+                        texts.push(Text {
+                            s: track.artist.clone(),
+                            r: Rect::new(row.x + sc(5), row.y + sc(23), row.w - sc(78), sc(19)),
+                            font: 2,
+                            col: theme.sub(),
+                            align: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        });
+                        for action in 0..3 {
+                            let r = l.queue_action(visible, action);
+                            let label = match action {
+                                0 => "↑",
+                                1 => "↓",
+                                _ => "×",
+                            };
+                            texts.push(Text {
+                                s: label.into(),
+                                r,
+                                font: 2,
+                                col: if action == 0 && relative == 0 { theme.sub() } else { theme.fg() },
+                                align: DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                            });
+                        }
+                    }
+                    if upcoming == 0 {
+                        texts.push(Text {
+                            s: if view.track.is_some() { "Nothing queued yet" } else { "Play a track to start a queue" }.into(),
+                            r: Rect::new(l.art.x + sc(12), l.art.y + sc(52), l.art.w - sc(24), sc(40)),
+                            font: 2,
+                            col: theme.sub(),
+                            align: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        });
+                    }
                 } else {
                     // Cover art, or the Melora logo when nothing is loaded.
                     let draw_art = |c: &mut Canvas, a: &Option<Arc<Image>>, alpha: f32| match a {
@@ -904,6 +1005,16 @@ impl Flyout {
 
                 // Search field backdrop (the EDIT sits on top).
                 c.fill_round_rect(l.search, l.search.h as f32 / 2.0, theme.field());
+                let queue_button_color = if queue_open { theme.accent_ui() } else { theme.track() };
+                c.fill_round_rect(l.queue_button, l.queue_button.h as f32 / 2.0, queue_button_color);
+                let upcoming = view.queue.len().saturating_sub(view.queue_index + 1);
+                texts.push(Text {
+                    s: format!("Queue {upcoming}"),
+                    r: l.queue_button,
+                    font: 2,
+                    col: if queue_open { Color::rgb(255, 255, 255) } else { theme.fg() },
+                    align: DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                });
                 if let Some(version) = app.dashboard.update_notice() {
                     c.fill_round_rect(l.update, sc(9) as f32, theme.field());
                     c.fill_round_rect(l.update_button, sc(7) as f32, theme.accent_ui());
@@ -981,6 +1092,18 @@ impl Flyout {
             0
         };
         (0..count.min(l.max_rows())).find(|&i| l.result_row(i).contains(x, y))
+    }
+
+    fn queue_row_at(&self, app: &App, x: i32, y: i32) -> Option<usize> {
+        let view = app.player.snapshot();
+        let s = self.st.borrow();
+        if !s.queue_open || self.overlay_active(&view) {
+            return None;
+        }
+        let upcoming = view.queue.len().saturating_sub(view.queue_index + 1);
+        let scroll = s.queue_scroll.min(upcoming.saturating_sub(s.layout.max_queue_rows()));
+        let shown = upcoming.saturating_sub(scroll).min(s.layout.max_queue_rows());
+        (0..shown).find(|&i| s.layout.queue_row(i).contains(x, y))
     }
 }
 
@@ -1078,6 +1201,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 fly.invalidate();
             } else {
                 let row = fly.row_at(&app, x, y);
+                let queue_row = fly.queue_row_at(&app, x, y);
                 let hit = {
                     let state = fly.st.borrow();
                     if state.layout.prev.contains(x, y) {
@@ -1099,11 +1223,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     let prog_hover = s.layout.progress.inflate(0, scale(10, s.dpi)).contains(x, y);
                     let c = s.prog_hover != prog_hover
                         || s.hover_row != row
+                        || s.hover_queue_row != queue_row
                         || s.hover != hit
                         || s.repeat_hover != repeat_hover
                         || s.shuffle_hover != shuffle_hover;
                     s.prog_hover = prog_hover;
                     s.hover_row = row;
+                    s.hover_queue_row = queue_row;
                     s.hover = hit;
                     s.repeat_hover = repeat_hover;
                     s.shuffle_hover = shuffle_hover;
@@ -1129,6 +1255,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             state.tracking = false;
             state.hover = None;
             state.hover_row = None;
+            state.hover_queue_row = None;
             state.repeat_hover = false;
             state.shuffle_hover = false;
             state.prog_hover = false;
@@ -1258,7 +1385,87 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 if l.update_button.contains(x, y) && app.dashboard.update_notice().is_some() {
                     app.check_for_updates(true);
                 }
+                if l.queue_button.contains(x, y) {
+                    let open = {
+                        let mut state = fly.st.borrow_mut();
+                        state.queue_open = !state.queue_open;
+                        state.queue_scroll = 0;
+                        state.queue_open
+                    };
+                    if open {
+                        app.player.send(Cmd::ClearResults);
+                    }
+                } else if fly.queue_row_at(&app, x, y).is_some() {
+                    let row = fly.queue_row_at(&app, x, y).unwrap();
+                    let view = app.player.snapshot();
+                    let scroll = fly.st.borrow().queue_scroll;
+                    let relative = scroll + row;
+                    let index = view.queue_index + 1 + relative;
+                    if index < view.queue.len() {
+                        let action = (0..3).find(|&a| l.queue_action(row, a).contains(x, y));
+                        match action {
+                            Some(0) if relative > 0 => app.player.send(Cmd::QueueMove {
+                                from: index,
+                                to: index - 1,
+                            }),
+                            Some(1) if index + 1 < view.queue.len() => app.player.send(Cmd::QueueMove {
+                                from: index,
+                                to: index + 1,
+                            }),
+                            Some(2) => app.player.send(Cmd::QueueRemove(index)),
+                            Some(_) => {}
+                            None => app.player.send(Cmd::QueuePlay(index)),
+                        }
+                    }
+                }
                 fly.invalidate();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16 as i16).signum();
+            if delta != 0 && fly.st.borrow().queue_open {
+                let view = app.player.snapshot();
+                let upcoming = view.queue.len().saturating_sub(view.queue_index + 1);
+                let max_scroll = upcoming.saturating_sub(fly.st.borrow().layout.max_queue_rows());
+                let mut state = fly.st.borrow_mut();
+                state.queue_scroll = if delta < 0 {
+                    (state.queue_scroll + 1).min(max_scroll)
+                } else {
+                    state.queue_scroll.saturating_sub(1)
+                };
+                drop(state);
+                fly.invalidate();
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = (lo_i16(lparam.0), hi_i16(lparam.0));
+            if let Some(index) = fly.row_at(&app, x, y) {
+                let view = app.player.snapshot();
+                if let Some(track) = view.results.get(index).cloned() {
+                    if let Ok(menu) = CreatePopupMenu() {
+                        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Play next"));
+                        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Add to queue"));
+                        let mut point = windows::Win32::Foundation::POINT::default();
+                        let _ = GetCursorPos(&mut point);
+                        let choice = TrackPopupMenu(
+                            menu,
+                            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_WORKAREA | TPM_TOPALIGN,
+                            point.x,
+                            point.y,
+                            Some(0),
+                            hwnd,
+                            None,
+                        );
+                        let _ = DestroyMenu(menu);
+                        match choice.0 {
+                            1 => app.player.send(Cmd::QueuePlayNext(track)),
+                            2 => app.player.send(Cmd::QueueAdd(track)),
+                            _ => {}
+                        }
+                    }
+                }
             }
             LRESULT(0)
         }

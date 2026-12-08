@@ -285,7 +285,10 @@ impl FlyoutLayout {
     }
 
     pub fn max_rows(&self) -> usize {
-        ((self.title.bottom() + self.artist.h - self.art.y) / self.row_h).max(1) as usize
+        // Search results replace the artwork panel, so every complete row must
+        // fit within that panel. The title area below the artwork is not part
+        // of the result container.
+        (self.art.h / self.row_h).max(1) as usize
     }
 
     pub fn queue_row(&self, visible_index: usize) -> Rect {
@@ -469,8 +472,15 @@ mod tests {
             assert!(l.progress.bottom() <= l.time_l.y);
             assert!(l.play.bottom() < l.search.y);
             assert!(l.max_rows() >= 4);
+            for i in 0..l.max_rows() {
+                let row = l.result_row(i);
+                assert!(l.art.contains(row.x, row.y));
+                assert!(l.art.contains(row.right() - 1, row.bottom() - 1));
+            }
             assert!(l.search.contains(l.queue_button.x, l.queue_button.y));
-            assert!(l.search.contains(l.queue_button.right() - 1, l.queue_button.bottom() - 1));
+            assert!(l
+                .search
+                .contains(l.queue_button.right() - 1, l.queue_button.bottom() - 1));
             for i in 0..l.max_queue_rows() {
                 let row = l.queue_row(i);
                 assert!(l.art.contains(row.x, row.y));

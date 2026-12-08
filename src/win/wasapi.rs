@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::Result as WinResult;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -20,6 +20,7 @@ pub fn spawn(shared: Arc<Shared>) -> JoinHandle<()> {
         .name("melora-audio".into())
         .stack_size(256 * 1024)
         .spawn(move || {
+            super::util::boost_audio_thread(true);
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
@@ -61,8 +62,8 @@ fn open(rate: u32) -> WinResult<Device> {
             wBitsPerSample: 32,
             cbSize: 0,
         };
-        // 100 ms shared buffer: small, but forgiving to scheduling hiccups.
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, FLAGS, 1_000_000, 0, &fmt, None)?;
+        // 200 ms shared buffer: rides out scheduling hiccups on a busy machine.
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, FLAGS, 2_000_000, 0, &fmt, None)?;
         let event = CreateEventW(None, false, false, None)?;
         client.SetEventHandle(event)?;
         let buffer_frames = client.GetBufferSize()?;
@@ -112,10 +113,9 @@ fn pump(dev: &Device, shared: &Shared, scratch: &mut Vec<f32>) -> WinResult<()> 
         for (dst, src) in out[..n].iter_mut().zip(&scratch[..n]) {
             *dst = *src * volume;
         }
-        for s in &mut out[n..] {
-            *s = 0.0;
-        }
-        dev.render.ReleaseBuffer(room, 0)?;
+        // Hand over only real audio. Padding with silence would delay the
+        // moment fresh data (e.g. after a network stall) is heard.
+        dev.render.ReleaseBuffer(got.frames as u32, 0)?;
     }
     Ok(())
 }
@@ -170,8 +170,10 @@ fn run(shared: &Shared) {
                     break;
                 }
             }
-            let w = unsafe { WaitForSingleObject(d.event, 100) };
-            if w == WAIT_OBJECT_0 && pump(d, shared, &mut scratch).is_err() {
+            // Wake on the device event, or every 100 ms regardless, so audio
+            // that arrives after a stall is queued immediately.
+            let _ = unsafe { WaitForSingleObject(d.event, 100) };
+            if pump(d, shared, &mut scratch).is_err() {
                 failed = true;
                 break;
             }

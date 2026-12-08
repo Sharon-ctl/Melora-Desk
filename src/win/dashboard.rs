@@ -221,7 +221,8 @@ impl Dashboard {
         if let Some(value) = available {
             state.update_available = value;
         }
-        state.update_checking = notice == "Checking for updates…";
+        state.update_checking = notice.starts_with("Checking for updates")
+            || notice.starts_with("Downloading ");
         state.notice = Some(notice);
         drop(state);
         self.invalidate();
@@ -433,7 +434,7 @@ impl Dashboard {
                         value: if update_checking {
                             "…".into()
                         } else if update_available {
-                            "Open".into()
+                            "Install".into()
                         } else {
                             "Check".into()
                         },
@@ -605,25 +606,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
                 Some(3) => app.set_smooth_progress(!app.settings.get().smooth_progress),
                 Some(4) => {
-                    let (checking, available) = {
-                        let state = dashboard.state.borrow();
-                        (state.update_checking, state.update_available)
-                    };
+                    let checking = dashboard.state.borrow().update_checking;
                     if !checking {
-                        if available {
-                            let url =
-                                wide("https://github.com/Sharon-ctl/Melora-Desk/releases/latest");
-                            let _ = ShellExecuteW(
-                                Some(hwnd),
-                                w!("open"),
-                                PCWSTR(url.as_ptr()),
-                                PCWSTR::null(),
-                                PCWSTR::null(),
-                                SW_SHOWNORMAL,
-                            );
-                        } else {
-                            app.check_for_updates();
-                        }
+                        app.check_for_updates();
                     }
                 }
                 _ => {}
@@ -637,7 +622,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         super::app::WM_APP_UPDATE_CHECKED => {
             let notice = Box::from_raw(lparam.0 as *mut String);
-            dashboard.set_update_state(Some(wparam.0 == 2), *notice);
+            match wparam.0 {
+                4 => {
+                    let path = wide(&notice);
+                    let launched = ShellExecuteW(
+                        Some(hwnd),
+                        w!("runas"),
+                        PCWSTR(path.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    );
+                    if launched.0 as isize > 32 {
+                        app.quit();
+                    } else {
+                        dashboard.set_update_state(
+                            Some(false),
+                            "Could not start the installer. Try checking again.".into(),
+                        );
+                    }
+                }
+                5 => dashboard.set_update_state(None, *notice),
+                _ => dashboard.set_update_state(Some(wparam.0 == 2), *notice),
+            }
             LRESULT(0)
         }
         WM_DPICHANGED => {

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::core::Result as WinResult;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -33,6 +34,7 @@ struct Device {
     render: IAudioRenderClient,
     event: HANDLE,
     buffer_frames: u32,
+    endpoint_id: String,
 }
 
 impl Drop for Device {
@@ -48,6 +50,7 @@ fn open(rate: u32) -> WinResult<Device> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let endpoint_id = endpoint_id(&dev)?;
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
         let fmt = WAVEFORMATEX {
             wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
@@ -69,7 +72,26 @@ fn open(rate: u32) -> WinResult<Device> {
             render,
             event,
             buffer_frames,
+            endpoint_id,
         })
+    }
+}
+
+/// Copy the endpoint ID and release the COM-allocated string returned by WASAPI.
+fn endpoint_id(device: &IMMDevice) -> WinResult<String> {
+    unsafe {
+        let id = device.GetId()?;
+        let value = String::from_utf16_lossy(id.as_wide());
+        CoTaskMemFree(Some(id.as_ptr().cast()));
+        Ok(value)
+    }
+}
+
+fn default_endpoint_id() -> WinResult<String> {
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        endpoint_id(&device)
     }
 }
 
@@ -135,7 +157,19 @@ fn run(shared: &Shared) {
 
         // Run until paused/stopped.
         let mut failed = false;
+        let mut last_endpoint_check = Instant::now();
         while shared.is_playing() {
+            // Windows does not invalidate an existing shared-mode client when
+            // the default output changes. Re-open it against the new endpoint.
+            if last_endpoint_check.elapsed() >= Duration::from_secs(1) {
+                last_endpoint_check = Instant::now();
+                if default_endpoint_id()
+                    .is_ok_and(|current| current != d.endpoint_id)
+                {
+                    failed = true;
+                    break;
+                }
+            }
             let w = unsafe { WaitForSingleObject(d.event, 100) };
             if w == WAIT_OBJECT_0 && pump(d, shared, &mut scratch).is_err() {
                 failed = true;

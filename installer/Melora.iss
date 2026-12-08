@@ -28,6 +28,9 @@ VersionInfoVersion={#AppVersion}.0
 VersionInfoProductName=Melora
 VersionInfoDescription=Melora Windows music player setup
 Uninstallable=yes
+CloseApplications=yes
+CloseApplicationsFilter=Melora.exe
+RestartApplications=no
 
 [Tasks]
 Name: "startup"; Description: "Start Melora when I sign in to Windows"; GroupDescription: "Melora options:"; Flags: checkedonce

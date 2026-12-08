@@ -12,12 +12,13 @@ Melora is a lightweight Windows music player that lives on the taskbar. It searc
 - Google Material icons for every control, and the same Melora logo in the app as on the installed icon.
 - Smooth 60 fps progress bar and instant-feeling seeking.
 - A song left paused for five minutes is released and Melora returns to its start screen.
-- Settings dashboard for launch at sign-in, media keys, smooth progress, and update checks.
+- Settings dashboard for launch at sign-in, media keys, smooth progress, and in-app updates.
 - Adapts to the primary taskbar's edge and size, including left, right, top, and bottom placement.
+- Keeps the taskbar controls available over the Start menu, presentations, and full-screen apps; switches to the new default audio output during playback.
 
 ## Install and use
 
-Download [Melora Setup](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.1/Melora-Setup-v0.5.1.exe) or the [portable app](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.1/Melora.exe). Setup requires administrator approval and includes the Microsoft Visual C++ runtimes for both x86 and x64. Launch at sign-in is selected by default and can be changed in the settings dashboard.
+Download [Melora Setup](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.2/Melora-Setup-v0.5.2.exe) or the [portable app](https://github.com/Sharon-ctl/Melora-Desk/releases/download/v0.5.2/Melora.exe). Setup requires administrator approval and includes the Microsoft Visual C++ runtimes for both x86 and x64. Launch at sign-in is selected by default and can be changed in the settings dashboard.
 
 Click the taskbar player to open the full player. Type a song or artist to search; matching tracks and artwork appear as you type. Select a result to start playback. Right-click the taskbar player and choose **Settings** to manage preferences, or use **Quit Melora** to exit.
 

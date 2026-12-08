@@ -104,7 +104,7 @@ impl App {
             .set_update_state(None, "Checking for updates…".into());
         let hwnd = self.dashboard.hwnd.get().0 as isize;
         std::thread::spawn(move || {
-            let result = (|| -> Result<String, String> {
+            let result = (|| -> Result<(usize, String), String> {
                 use crate::ytm::Transport;
                 let net = WinHttp::new()?;
                 let response = net
@@ -134,20 +134,69 @@ impl App {
                 }
                 let json: serde_json::Value =
                     serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
-                json.get("tag_name")
+                let tag = json
+                    .get("tag_name")
                     .and_then(|v| v.as_str())
                     .map(str::to_owned)
-                    .ok_or_else(|| "No release version found".into())
+                    .ok_or_else(|| "No release version found")?;
+                if version_tuple(&tag) <= version_tuple(env!("CARGO_PKG_VERSION")) {
+                    return Ok((
+                        1,
+                        format!("Melora is up to date (v{})", env!("CARGO_PKG_VERSION")),
+                    ));
+                }
+
+                let asset_name = format!("Melora-Setup-{tag}.exe");
+                let download_url = json
+                    .get("assets")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|assets| {
+                        assets.iter().find(|asset| {
+                            asset.get("name").and_then(serde_json::Value::as_str)
+                                == Some(asset_name.as_str())
+                        })
+                    })
+                    .and_then(|asset| asset.get("browser_download_url"))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| format!("Release {tag} has no Windows installer"))?;
+                if !download_url
+                    .starts_with("https://github.com/Sharon-ctl/Melora-Desk/releases/download/")
+                {
+                    return Err("The installer link is not a Melora GitHub release".into());
+                }
+
+                let progress = Box::into_raw(Box::new(format!("Downloading {tag}…")));
+                unsafe {
+                    if PostMessageW(
+                        Some(HWND(hwnd as *mut _)),
+                        WM_APP_UPDATE_CHECKED,
+                        WPARAM(5),
+                        LPARAM(progress as isize),
+                    )
+                    .is_err()
+                    {
+                        drop(Box::from_raw(progress));
+                    }
+                }
+
+                let installer = net
+                    .get(
+                        download_url,
+                        &[("User-Agent", format!("Melora-Desk/{}", env!("CARGO_PKG_VERSION")))],
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if installer.status != 200 || !installer.body.starts_with(b"MZ") {
+                    return Err(format!("Installer download failed (HTTP {})", installer.status));
+                }
+                let path = std::env::temp_dir().join("Melora-Setup-update.exe");
+                std::fs::write(&path, &installer.body)
+                    .map_err(|e| format!("Could not save the installer: {e}"))?;
+                Ok((4, path.to_string_lossy().into_owned()))
             })();
             let (code, text) = match result {
-                Ok(tag) if version_tuple(&tag) > version_tuple(env!("CARGO_PKG_VERSION")) => {
-                    (2usize, format!("Update available: {tag}"))
-                }
-                Ok(_) => (
-                    1usize,
-                    format!("Melora is up to date (v{})", env!("CARGO_PKG_VERSION")),
-                ),
-                Err(error) => (3usize, format!("Update check failed: {error}")),
+                Ok(outcome) => outcome,
+                Err(error) => (3usize, format!("Update failed: {error}")),
             };
             let boxed = Box::into_raw(Box::new(text));
             unsafe {

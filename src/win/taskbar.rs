@@ -19,7 +19,7 @@ pub struct TaskbarInfo {
     pub tray: Option<Rect>,
     pub work: Rect,
     pub dpi: u32,
-    /// False when the taskbar is hidden, auto-hidden or a game is full screen.
+    /// False when the taskbar is hidden, auto-hidden, or too small for the bar.
     pub usable: bool,
 }
 
@@ -46,16 +46,6 @@ fn infer_edge(rc: Rect, mon: Rect) -> Edge {
         Edge::Left
     } else {
         Edge::Right
-    }
-}
-
-fn fullscreen_busy() -> bool {
-    unsafe {
-        match SHQueryUserNotificationState() {
-            // BUSY, RUNNING_D3D_FULL_SCREEN, PRESENTATION_MODE
-            Ok(s) => matches!(s.0, 2..=4),
-            Err(_) => false,
-        }
     }
 }
 
@@ -104,7 +94,9 @@ pub fn query(tb: HWND) -> Option<TaskbarInfo> {
 
         let dpi = GetDpiForWindow(tb).max(96);
         let thickness = if edge.vertical() { rect.w } else { rect.h };
-        let usable = IsWindowVisible(tb).as_bool() && thickness >= 16 && !fullscreen_busy();
+        // Keep the compact player available while Start, a presentation, or a
+        // full-screen app is active. The topmost bar can still receive clicks.
+        let usable = IsWindowVisible(tb).as_bool() && thickness >= 16;
 
         Some(TaskbarInfo {
             hwnd: tb,

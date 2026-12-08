@@ -191,7 +191,7 @@ pub fn place_flyout(
 // ---------------------------------------------------------------- flyout
 
 pub const FLYOUT_W: i32 = 300;
-pub const FLYOUT_H: i32 = 508;
+pub const FLYOUT_H: i32 = 554;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlyoutLayout {

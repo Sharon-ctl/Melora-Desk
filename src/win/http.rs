@@ -2,7 +2,8 @@
 //! so the exe carries no TLS stack of its own.
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::*;
@@ -27,8 +28,10 @@ impl Drop for Handle {
 
 pub struct WinHttp {
     session: Handle,
-    // Keeps connects for the same host from racing handle creation.
-    _guard: Mutex<()>,
+    /// One connection handle per host, reused for every request so streaming
+    /// range requests ride a single kept-alive TLS connection instead of
+    /// paying a new handshake each time (painful on slow links).
+    conns: Mutex<HashMap<String, Arc<Handle>>>,
 }
 
 impl WinHttp {
@@ -67,8 +70,30 @@ impl WinHttp {
             );
             Ok(Self {
                 session: Handle(s),
-                _guard: Mutex::new(()),
+                conns: Mutex::new(HashMap::new()),
             })
+        }
+    }
+
+    fn conn_for(&self, key: &str, host: &str, port: u16, fresh: bool) -> Result<Arc<Handle>, YtmError> {
+        let mut map = self.conns.lock().unwrap();
+        if fresh {
+            map.remove(key);
+        } else if let Some(c) = map.get(key) {
+            return Ok(c.clone());
+        }
+        unsafe {
+            let whost = wide(host);
+            let h = WinHttpConnect(self.session.0, pcwstr(&whost), port, 0);
+            if h.is_null() {
+                return Err(YtmError::Network("connect failed".into()));
+            }
+            if map.len() >= 6 {
+                map.clear(); // stream hosts change per song; keep this small
+            }
+            let c = Arc::new(Handle(h));
+            map.insert(key.to_owned(), c.clone());
+            Ok(c)
         }
     }
 
@@ -80,16 +105,37 @@ impl WinHttp {
         body: &[u8],
         range: Option<(u64, u64)>,
     ) -> Result<Response, YtmError> {
-        let net = |m: &str| YtmError::Network(m.to_owned());
-        let (secure, host, port, path) = split_url(url).ok_or_else(|| net("bad url"))?;
-        unsafe {
-            let whost = wide(&host);
-            let conn = Handle(WinHttpConnect(self.session.0, pcwstr(&whost), port, 0));
-            if conn.0.is_null() {
-                return Err(net("connect failed"));
+        let (secure, host, port, path) =
+            split_url(url).ok_or_else(|| YtmError::Network("bad url".into()))?;
+        let key = format!("{host}:{port}");
+        let mut last = YtmError::Network("request failed".into());
+        for attempt in 0..2 {
+            let conn = self.conn_for(&key, &host, port, attempt > 0)?;
+            match self.send(&conn, secure, &path, method, headers, body, range) {
+                Ok(r) => return Ok(r),
+                // A kept-alive connection can go stale; retry once on a fresh one.
+                Err(YtmError::Network(m)) => last = YtmError::Network(m),
+                Err(e) => return Err(e),
             }
+        }
+        Err(last)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send(
+        &self,
+        conn: &Handle,
+        secure: bool,
+        path: &str,
+        method: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        range: Option<(u64, u64)>,
+    ) -> Result<Response, YtmError> {
+        let net = |m: &str| YtmError::Network(m.to_owned());
+        unsafe {
             let wmethod = wide(method);
-            let wpath = wide(&path);
+            let wpath = wide(path);
             let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
             let req = Handle(WinHttpOpenRequest(
                 conn.0,

@@ -813,6 +813,7 @@ impl Flyout {
                         Color::rgb(235, 90, 90),
                     ),
                     (Some(t), Status::Loading) => (t.title.clone(), "Loading…".to_owned(), theme.sub()),
+                    (Some(t), Status::Playing) if view.buffering => (t.title.clone(), "Buffering…".to_owned(), theme.sub()),
                     (Some(t), _) => (t.title.clone(), t.artist.clone(), theme.sub()),
                     (None, _) => (
                         "Melora".to_owned(),

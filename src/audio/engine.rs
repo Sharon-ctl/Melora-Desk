@@ -1,15 +1,16 @@
 //! Playback engine: a decoder thread feeds a small sample ring; the audio
 //! device thread (WASAPI on Windows) drains it through [`Shared::pop`].
 //!
-//! The ring holds ~1.5 s of audio. That is enough to ride out a slow range
-//! request while costing only ~0.5 MB of RAM.
+//! The ring holds ~4 s of decoded audio (about 1.4 MB). The network side has
+//! its own, much longer, download-ahead buffer (see `prefetch`), so this only
+//! has to cover scheduling hiccups on a busy machine.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use symphonia::core::io::MediaSource;
 
@@ -21,6 +22,8 @@ pub enum EngineEvent {
     Ended,
     /// Reading or decoding failed mid-track.
     Failed(String),
+    /// Playback ran out of audio (true) or recovered (false): the network is behind.
+    Buffering(bool),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,6 +41,8 @@ struct Inner {
     generation: u32,
     playing: bool,
     quit: bool,
+    starved_since: Option<Instant>,
+    starved: bool,
 }
 
 pub struct Shared {
@@ -69,6 +74,8 @@ impl Shared {
                 generation: 0,
                 playing: false,
                 quit: false,
+                starved_since: None,
+                starved: false,
             }),
             cv: Condvar::new(),
             frames: AtomicU64::new(0),
@@ -89,7 +96,25 @@ impl Shared {
         if ended {
             g.ended_sent = true;
         }
+        // Underrun tracking: only a stall that lasts (not a seek's brief refill) counts.
+        let mut buffering = None;
+        if g.playing && !g.eof && n < want {
+            let since = *g.starved_since.get_or_insert_with(Instant::now);
+            if !g.starved && since.elapsed() > Duration::from_millis(350) {
+                g.starved = true;
+                buffering = Some(true);
+            }
+        } else if n == want || g.eof || !g.playing {
+            g.starved_since = None;
+            if g.starved {
+                g.starved = false;
+                buffering = Some(false);
+            }
+        }
         drop(g);
+        if let Some(b) = buffering {
+            (self.on_event)(EngineEvent::Buffering(b));
+        }
         self.frames.fetch_add((n / 2) as u64, Ordering::Relaxed);
         self.cv.notify_all();
         if ended {
@@ -232,6 +257,7 @@ fn decoder_thread(
     rx: Receiver<Cmd>,
     on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>,
 ) {
+    super::thread_init();
     let mut dec: Option<TrackDecoder> = None;
     let mut pcm: Vec<f32> = Vec::with_capacity(16 * 1024);
 
@@ -239,7 +265,7 @@ fn decoder_thread(
         let mut g = sh.m.lock().unwrap();
         g.samples.clear();
         g.samples.shrink_to(0);
-        g.cap = (rate as usize) * 2 * 3 / 2; // 1.5 s of stereo
+        g.cap = (rate as usize) * 2 * 4; // 4 s of stereo
         let want = g.cap + 16 * 1024;
         g.samples.reserve(want);
         g.eof = eof;
@@ -339,7 +365,35 @@ mod tests {
     use crate::audio::ranged::testing::MemFetch;
     use crate::audio::ranged::RangedSource;
     use std::sync::atomic::AtomicUsize;
-    use std::time::Instant;
+
+    #[test]
+    fn a_lasting_underrun_reports_buffering_and_recovery() {
+        let events = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let ev = events.clone();
+        let shared = Shared::new(Arc::new(move |e| {
+            if let EngineEvent::Buffering(b) = e {
+                ev.lock().unwrap().push(b);
+            }
+        }));
+        {
+            let mut g = shared.m.lock().unwrap();
+            g.playing = true;
+            g.eof = false;
+            g.ended_sent = false;
+        }
+        let mut out = [0.0f32; 64];
+        // A brief gap (a seek refilling the ring) must not flash "buffering".
+        shared.pop(&mut out);
+        assert!(events.lock().unwrap().is_empty());
+        std::thread::sleep(Duration::from_millis(420));
+        shared.pop(&mut out);
+        shared.pop(&mut out);
+        assert_eq!(*events.lock().unwrap(), vec![true], "reported once");
+        // Audio arrives again.
+        shared.m.lock().unwrap().samples.extend(std::iter::repeat(0.1f32).take(256));
+        shared.pop(&mut out);
+        assert_eq!(*events.lock().unwrap(), vec![true, false]);
+    }
 
     fn fixture() -> Box<dyn MediaSource> {
         let data = std::fs::read(concat!(

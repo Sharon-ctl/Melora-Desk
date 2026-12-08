@@ -11,7 +11,8 @@ use std::thread;
 
 use crate::art;
 use crate::audio::engine::{Engine, EngineEvent};
-use crate::audio::ranged::{RangeFetch, RangedSource};
+use crate::audio::prefetch::PrefetchSource;
+use crate::audio::ranged::RangeFetch;
 use crate::canvas::{Color, Image};
 use crate::ytm::parse::{art_url_sized, video_thumb_url};
 use crate::ytm::{Stream, Track, Transport, YtmClient, YtmError};
@@ -45,6 +46,8 @@ pub struct View {
     pub search_query: String,
     pub art: Option<Arc<Image>>,
     pub art_accent: Option<Color>,
+    /// Playing, but the network is behind and the audio ran dry.
+    pub buffering: bool,
 }
 
 impl View {
@@ -64,6 +67,8 @@ pub enum Cmd {
     Seek(f64),
     SetRepeat(bool),
     SetShuffle(bool),
+    /// Engine reports an underrun (true) or recovery (false).
+    Buffering(bool),
     /// Pause timeout: if still paused, drop the song and return to the start screen.
     ResetIfPaused,
     Ended,
@@ -92,6 +97,7 @@ impl Player {
             let _ = ev_tx.send(match ev {
                 EngineEvent::Ended => Cmd::Ended,
                 EngineEvent::Failed(e) => Cmd::Failed(e),
+                EngineEvent::Buffering(b) => Cmd::Buffering(b),
             });
         })));
 
@@ -425,6 +431,7 @@ impl Worker {
                     }
                 }
                 Cmd::Failed(e) => self.stream_failed(e),
+                Cmd::Buffering(b) => self.update(|v| v.buffering = b),
             }
         }
         self.engine.stop();
@@ -443,6 +450,7 @@ impl Worker {
             v.duration = 0.0;
             v.art = None;
             v.art_accent = None;
+            v.buffering = false;
         });
     }
 
@@ -611,7 +619,7 @@ impl Worker {
         } else {
             fetch.probe_len()?
         };
-        let src = RangedSource::new(fetch, len);
+        let src = PrefetchSource::new(fetch, len);
         let info = self.engine.load(Box::new(src)).map_err(YtmError::Network)?;
         Ok(info.duration.or(s.duration))
     }

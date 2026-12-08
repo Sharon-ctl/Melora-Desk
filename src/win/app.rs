@@ -606,6 +606,8 @@ pub fn run() {
         }
         let hinst: HINSTANCE = GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
 
+        super::util::disable_power_throttling();
+        crate::audio::set_thread_init(super::util::boost_worker_thread);
         let Ok(net) = WinHttp::new() else { return };
         TASKBAR_CREATED.store(
             RegisterWindowMessageW(w!("TaskbarCreated")),
